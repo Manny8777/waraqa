@@ -1,0 +1,514 @@
+"""Page layout rules for Arabic and classical turath books.
+
+Splits two-page RTL spreads, assigns line roles (including MATN, SHARH, MARGINALIA, FOOTNOTE),
+computes reading order (Header -> Matn -> Sharh/Body -> Marginalia -> Footnotes -> Page number),
+marks paragraph starts, and verifies verse couplets by Arabic rhyme.
+"""
+
+from __future__ import annotations
+
+import re
+from collections import Counter
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass, field
+
+import numpy as np
+
+from ..alphabet import strip_diacritics
+from .geometry import line_height
+from .roles import Role
+
+Boxes = Sequence[Sequence[float]]
+HINTED = {
+    Role.MATN,
+    Role.SHARH,
+    Role.MARGINALIA,
+    Role.HEADING,
+    Role.HEADER,
+    Role.FOOTNOTE,
+    Role.CAPTION,
+    Role.TABLE,
+    Role.FIGURE_TEXT,
+    Role.CODE,
+}
+FLOWING = (Role.BODY, Role.SHARH, Role.HEADING, Role.POETRY, Role.CAPTION, Role.CODE)
+DIGITS_ONLY = re.compile(r"^[\s\-–—()\[\]۰-۹٠-٩0-9.:/]+$")
+LEADER_NUMBER = re.compile(r"^[\s.…·ـ_\-]*[0-9۰-۹٠-٩]{1,4}[\s.…·ـ_\-]*$")
+LEADER = re.compile(r"^[\s.…·ـ_\-]*$")
+ARABIC_LETTER = re.compile("[ء-يپچژکگیۀٱ]")
+FOLD = str.maketrans(
+    {"ي": "ى", "ی": "ى", "ك": "ك", "ک": "ك", "ة": "ه", "ۀ": "ه", "أ": "ا", "إ": "ا", "آ": "ا", "ٱ": "ا"}
+)
+NOTE_NUMBER = re.compile(r"^\W{0,2}([0-9۰-۹٠-٩]{1,3})\s*[.)\-:]|^[^.:]{1,40}\.\s*([0-9۰-۹٠-٩]{1,3})\s*:")
+TO_ASCII = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
+
+
+@dataclass
+class Layout:
+    order: list[int] = field(default_factory=list)
+    roles: dict[int, Role] = field(default_factory=dict)
+    starts: set[int] = field(default_factory=set)
+    pairs: list[tuple[int, int]] = field(default_factory=list)  # couplets: (right half, left half)
+    entries: list[tuple[int, int]] = field(default_factory=list)  # contents rows: (title, page number)
+    spread: bool = False
+
+
+def layout(
+    boxes: Boxes,
+    texts: Sequence[str],
+    width: float,
+    height: float,
+    hints: Mapping[int, Role] | None = None,
+    figures: Boxes = (),
+) -> Layout:
+    out = Layout()
+    if not boxes:
+        return out
+    hm = line_height(boxes)
+    spread = split_spread(boxes, width, height)
+    out.spread = spread is not None
+    for ids in spread or [list(range(len(boxes)))]:
+        part = _page(ids, boxes, texts, hm, hints, figures)
+        out.order += part.order
+        out.roles.update(part.roles)
+        out.starts |= part.starts
+        out.pairs += part.pairs
+        out.entries += part.entries
+    return out
+
+
+def split_spread(boxes: Boxes, width: float, height: float) -> tuple[list[int], list[int]] | None:
+    """Landscape scan of two pages: widest empty vertical band near the middle -> (right page, left page)."""
+    if width < 1.1 * height or len(boxes) < 6:
+        return None
+    cover = np.zeros(int(width) + 1, int)
+    cy = [(b[1] + b[3]) / 2 for b in boxes]
+    y_lo, y_hi = np.percentile(cy, 5), np.percentile(cy, 95)
+    for b, c in zip(boxes, cy):
+        if b[2] - b[0] < 0.6 * width and y_lo <= c <= y_hi:
+            cover[int(b[0]) : int(b[2]) + 1] += 1
+    allowed = max(1, int(0.04 * len(boxes)))
+    best_run, gutter, run = 0, None, 0
+    for x in range(int(0.35 * width), int(0.65 * width)):
+        run = run + 1 if cover[x] <= allowed else 0
+        if run > best_run:
+            best_run, gutter = run, x - run // 2
+    if gutter is None or best_run < 0.01 * width:
+        return None
+    right = [i for i, b in enumerate(boxes) if (b[0] + b[2]) / 2 >= gutter]
+    left = [i for i, b in enumerate(boxes) if (b[0] + b[2]) / 2 < gutter]
+    return right, left
+
+
+def is_verse(pairs: Sequence[tuple[int, int]], texts: Sequence[str]) -> bool | None:
+    """Check whether side-by-side rows rhyme like Arabic verse (urjuza/masnavi internal rhyme or qasida monorhyme).
+
+    Strips Arabic diacritics before inspecting the rhyme letter (rawi).
+    """
+    both = [(_ending(texts[a], 1), _ending(texts[b], 1)) for a, b in pairs]
+    both = [(x, y) for x, y in both if x and y]
+    if len(both) < 3:
+        return None
+    # Urjuza / rajaz / masnavi: each couplet rhymes internally (0.65 avoids 2/4 Arabic prose coincidences on ة/ا)
+    if sum(x == y for x, y in both) >= 0.65 * len(both):
+        return True
+    # Qasida: every second hemistich (ajuz) shares the same rawi (last 1 or 2 base letters)
+    ends1 = [e for e in (_ending(texts[b], 1) for _, b in pairs) if e]
+    ends2 = [e for e in (_ending(texts[b], 2) for _, b in pairs) if e]
+    if len(ends2) >= 4 and Counter(ends2).most_common(1)[0][1] >= 0.6 * len(ends2):
+        return True
+    return len(ends1) >= 4 and Counter(ends1).most_common(1)[0][1] >= 0.75 * len(ends1)
+
+
+def rows(ids: Sequence[int], boxes: Boxes, hm: float) -> list[list[int]]:
+    out: list[tuple[float, list[int]]] = []
+    for i in sorted(ids, key=lambda i: (boxes[i][1] + boxes[i][3]) / 2):
+        cy = (boxes[i][1] + boxes[i][3]) / 2
+        if out and abs(cy - out[-1][0]) < 0.5 * hm:
+            out[-1][1].append(i)
+        else:
+            out.append((cy, [i]))
+    return [m for _, m in out]
+
+
+def columns(ids: Sequence[int], boxes: Boxes, hm: float) -> list[list[int]]:
+    groups: list[dict] = []
+    for i in sorted(ids, key=lambda i: boxes[i][0]):
+        if groups and boxes[i][0] <= groups[-1]["x1"] - 0.4 * hm:
+            groups[-1]["ids"].append(i)
+            groups[-1]["x1"] = max(groups[-1]["x1"], boxes[i][2])
+        else:
+            groups.append({"x1": boxes[i][2], "ids": [i]})
+    return [g["ids"] for g in sorted(groups, key=lambda g: -g["x1"])]
+
+
+def _ending(text: str, n: int) -> str | None:
+    clean = strip_diacritics(text or "").translate(FOLD)
+    letters = "".join(ARABIC_LETTER.findall(clean))
+    return letters[-n:] if len(letters) >= n else None
+
+
+def _couplet_rows(ids: Sequence[int], boxes: Boxes, hm: float) -> list[tuple[int, int]]:
+    candidates = []
+    for row in rows(ids, boxes, hm):
+        if len(row) == 2:
+            a, b = sorted(row, key=lambda i: -boxes[i][2])
+            if boxes[a][0] - boxes[b][2] > 0.8 * hm:
+                candidates.append((a, b, (boxes[a][0] + boxes[b][2]) / 2))
+    if len(candidates) < 2:
+        return []
+    mid = np.median([g for *_, g in candidates])
+    span = max(boxes[a][2] for a, *_ in candidates) - min(boxes[b][0] for _, b, _ in candidates)
+    return [(a, b) for a, b, g in candidates if abs(g - mid) < 0.08 * span]
+
+
+def contents_rows(ids: Sequence[int], boxes: Boxes, texts: Sequence[str], hm: float) -> list[tuple[int, int]]:
+    found = []
+    for row in rows(ids, boxes, hm):
+        row = [i for i in sorted(row, key=lambda i: -boxes[i][2]) if not LEADER.match(texts[i] or "")]
+        if len(row) == 2:
+            title, number = row
+            if LEADER_NUMBER.match(texts[number] or "") and len(ARABIC_LETTER.findall(texts[title] or "")) >= 2:
+                found.append((title, number))
+    return found if len(found) >= 3 else []
+
+
+def _page(
+    ids: list[int], boxes: Boxes, texts: Sequence[str], hm: float, hints: Mapping[int, Role] | None, figures: Boxes
+) -> Layout:
+    out = Layout()
+    if not ids:
+        return out
+    roles, starts = out.roles, out.starts
+    top = min(boxes[i][1] for i in ids)
+    bottom = max(boxes[i][3] for i in ids)
+    span = max(1.0, bottom - top)
+    by_y = sorted(ids, key=lambda i: boxes[i][1])
+    gaps = [boxes[b][1] - boxes[a][1] for a, b in zip(by_y, by_y[1:]) if 0 < boxes[b][1] - boxes[a][1] < 3 * hm]
+    step = float(np.median(gaps or [1.5 * hm]))
+
+    out.entries = contents_rows(ids, boxes, texts, hm)
+    for title, number in out.entries:
+        roles[title] = roles[number] = Role.BODY
+        starts.add(title)
+
+    for i in ids:
+        if i in roles:
+            continue
+        t = (texts[i] or "").strip()
+        at_edge = boxes[i][1] - top < 0.06 * span or bottom - boxes[i][3] < 0.06 * span
+        if at_edge and (
+            (t and DIGITS_ONLY.match(t) and len(t) <= 6) or (not t and boxes[i][2] - boxes[i][0] < 2.5 * hm)
+        ):
+            roles[i] = Role.PAGE_NUMBER
+
+    toc_band = (
+        (
+            min(boxes[i][1] for e in out.entries for i in e) - hm,
+            max(boxes[i][3] for e in out.entries for i in e) + hm,
+        )
+        if out.entries
+        else None
+    )
+
+    for k, i in enumerate(by_y):
+        hint = hints.get(i) if hints else None
+        if hint == Role.HEADER and boxes[i][1] - top >= 0.14 * span:
+            hint = None
+        if hint == Role.TABLE and toc_band is not None and toc_band[0] <= boxes[i][1] <= toc_band[1]:
+            hint = None
+        if hint in HINTED and i not in roles:
+            roles[i] = hint
+            prev = by_y[k - 1] if k else None
+            opens_block = prev is None or roles.get(prev) != hint or boxes[i][1] - boxes[prev][3] > 0.8 * hm
+            if hint == Role.CODE or (
+                hint in (Role.HEADING, Role.FOOTNOTE, Role.CAPTION, Role.MATN, Role.MARGINALIA) and opens_block
+            ):
+                starts.add(i)
+
+    # Detect paragraph starts inside MATN, SHARH, and MARGINALIA columns too
+    for special_role in (Role.MATN, Role.SHARH, Role.MARGINALIA):
+        block_ids = [i for i in ids if roles.get(i) == special_role]
+        for col in columns(block_ids, boxes, hm):
+            _mark_paragraph_starts(col, boxes, starts, hm, figures)
+
+    rest = [i for i in by_y if i not in roles]
+
+    if hints is None:
+        _rule_header_and_footnotes(rest, boxes, roles, starts, top, span, step, hm)
+        rest = [i for i in rest if i not in roles]
+
+    pairs = _couplet_rows(rest, boxes, hm)
+    if is_verse(pairs, texts) is False:
+        pairs = []
+    for a, b in pairs:
+        roles[a] = roles[b] = Role.POETRY
+        starts.add(a)
+    out.pairs = pairs
+    rest = [i for i in rest if i not in roles]
+
+    for col in columns(rest, boxes, hm):
+        _column_roles(col, boxes, roles, starts, step, hm, figures, rules_only=hints is None)
+
+    out.order = _order(ids, boxes, texts, roles, [*pairs, *out.entries], hm)
+    return out
+
+
+def _rule_header_and_footnotes(rest, boxes, roles, starts, top, span, step, hm) -> None:
+    if len(rest) > 3:
+        first = rest[0]
+        nxt = next((j for j in rest if boxes[j][1] > boxes[first][3] + 0.2 * hm), None)
+        if nxt is not None and boxes[nxt][1] - boxes[first][1] > 1.6 * step and boxes[first][1] - top < 0.08 * span:
+            for j in rest:
+                if boxes[j][1] < boxes[nxt][1] - 0.3 * hm:
+                    roles[j] = Role.HEADER
+    rest = [i for i in rest if i not in roles]
+    if len(rest) > 4:
+        body_h = np.median([boxes[i][3] - boxes[i][1] for i in rest])
+        for k in range(len(rest) - 1, 0, -1):
+            a, b = rest[k - 1], rest[k]
+            if boxes[b][1] - boxes[a][1] > 1.35 * step:
+                tail = rest[k:]
+                if (
+                    len(tail) <= 0.4 * len(rest)
+                    and np.median([boxes[i][3] - boxes[i][1] for i in tail]) < 0.88 * body_h
+                ):
+                    for j in tail:
+                        roles[j] = Role.FOOTNOTE
+                    starts.add(tail[0])
+                break
+
+
+def _mark_paragraph_starts(col, boxes, starts, hm, figures) -> None:
+    if len(col) < 2:
+        return
+    x0 = np.percentile([boxes[i][0] for i in col], 10)
+    x1 = np.percentile([boxes[i][2] for i in col], 90)
+    width = max(1.0, x1 - x0)
+    left, right = _text_edges(col, boxes, figures, x0, x1, hm)
+    ys = sorted(col, key=lambda i: boxes[i][1])
+    for p, i in zip(ys, ys[1:]):
+        if 0.8 * hm < right[i] - boxes[i][2] < 0.5 * width or boxes[p][0] - left[p] > 2.0 * hm:
+            starts.add(i)
+
+
+def _column_roles(col, boxes, roles, starts, step, hm, figures, rules_only: bool) -> None:
+    x0 = np.percentile([boxes[i][0] for i in col], 10)
+    x1 = np.percentile([boxes[i][2] for i in col], 90)
+    width = max(1.0, x1 - x0)
+    left, right = _text_edges(col, boxes, figures, x0, x1, hm)
+    ys = sorted(col, key=lambda i: boxes[i][1])
+    if rules_only:
+        for k, i in enumerate(ys):
+            w = boxes[i][2] - boxes[i][0]
+            c = (boxes[i][0] + boxes[i][2]) / 2
+            above = boxes[i][1] - boxes[ys[k - 1]][1] if k else 9 * step
+            below = boxes[ys[k + 1]][1] - boxes[i][1] if k + 1 < len(ys) else 9 * step
+            centred = abs(c - (x0 + x1) / 2) < 0.08 * width and w < 0.75 * width
+            taller = boxes[i][3] - boxes[i][1] > 1.4 * hm and w < 0.9 * width
+            if (centred and above > 1.3 * step and below > 1.3 * step) or taller:
+                roles[i] = Role.HEADING
+                starts.add(i)
+    for i in col:
+        roles.setdefault(i, Role.BODY)
+    body = [i for i in ys if roles[i] == Role.BODY]
+    for p, i in zip(body, body[1:]):
+        if 0.8 * hm < right[i] - boxes[i][2] < 0.5 * width or boxes[p][0] - left[p] > 2.0 * hm:
+            starts.add(i)
+    if body:
+        k = ys.index(body[0])
+        first = body[0]
+        if (k and roles.get(ys[k - 1]) == Role.HEADING) or 0.8 * hm < right[first] - boxes[first][2] < 0.5 * width:
+            starts.add(first)
+
+
+def _text_edges(col, boxes, figures, x0, x1, hm) -> tuple[dict[int, float], dict[int, float]]:
+    left = dict.fromkeys(col, x0)
+    right = dict.fromkeys(col, x1)
+    for f in figures:
+        beside = [i for i in col if boxes[i][1] < f[3] and boxes[i][3] > f[1]]
+        on_left = [i for i in beside if f[2] <= boxes[i][0] + 0.5 * hm]
+        on_right = [i for i in beside if f[0] >= boxes[i][2] - 0.5 * hm]
+        if len(on_left) >= 2:
+            edge = float(np.percentile([boxes[i][0] for i in on_left], 10))
+            for i in on_left:
+                left[i] = max(left[i], edge)
+        if len(on_right) >= 2:
+            edge = float(np.percentile([boxes[i][2] for i in on_right], 90))
+            for i in on_right:
+                right[i] = min(right[i], edge)
+    return left, right
+
+
+def _by_note_number(notes: list[int], texts: Sequence[str]) -> list[int]:
+    groups: list[tuple[int, list[int]]] = []
+    for i in notes:
+        m = NOTE_NUMBER.match(texts[i] or "")
+        if m:
+            groups.append((int((m.group(1) or m.group(2)).translate(TO_ASCII)), [i]))
+        elif groups:
+            groups[-1][1].append(i)
+        else:
+            return notes
+    if len(groups) < 2:
+        return notes
+    return [i for _, g in sorted(groups, key=lambda g: g[0]) for i in g]
+
+
+def _split_vertical_blocks(block: list[int], boxes: Boxes, hm: float) -> list[list[int]]:
+    """Split lines of the same role into separate vertical blocks when separated by a large gap."""
+    ordered = sorted(block, key=lambda i: boxes[i][1])
+    if not ordered:
+        return []
+    groups: list[list[int]] = [[ordered[0]]]
+    max_y = boxes[ordered[0]][3]
+    for i in ordered[1:]:
+        if boxes[i][1] - max_y > 4.0 * hm:
+            groups.append([i])
+            max_y = boxes[i][3]
+        else:
+            groups[-1].append(i)
+            max_y = max(max_y, boxes[i][3])
+    return groups
+
+
+def _order_flow(main: list[int], boxes: Boxes, hm: float, left_of: dict[int, int]) -> list[int]:
+    """Order flowing lines in RTL columns while keeping spanning headers/intros from merging columns."""
+
+    def _emit_band(band: list[int]) -> list[int]:
+        out: list[int] = []
+        for col in columns(band, boxes, hm):
+            for i in sorted(col, key=lambda idx: boxes[idx][1]):
+                out.append(i)
+                if i in left_of:
+                    out.append(left_of[i])
+        return out
+
+    if len(main) < 3:
+        return _emit_band(main)
+
+    def _eff_box(i: int) -> tuple[float, float, float, float]:
+        b = boxes[i]
+        if i not in left_of:
+            return (b[0], b[1], b[2], b[3])
+        lb = boxes[left_of[i]]
+        return (min(b[0], lb[0]), min(b[1], lb[1]), max(b[2], lb[2]), max(b[3], lb[3]))
+
+    eff = {i: _eff_box(i) for i in main}
+    x_min = min(b[0] for b in eff.values())
+    x_max = max(b[2] for b in eff.values())
+    span_w = max(1.0, x_max - x_min)
+
+    narrow = [i for i in main if i not in left_of and (eff[i][2] - eff[i][0]) < 0.58 * span_w]
+    narrow_cols = [c for c in columns(narrow, boxes, hm) if len(c) >= 2]
+    if len(narrow_cols) < 2:
+        return _emit_band(main)
+
+    # Confirm at least two columns actually coexist vertically (genuinely side-by-side layout).
+    col_bounds = [
+        (
+            min(boxes[i][0] for i in c),
+            min(boxes[i][1] for i in c),
+            max(boxes[i][2] for i in c),
+            max(boxes[i][3] for i in c),
+        )
+        for c in narrow_cols
+    ]
+    has_side_by_side = any(
+        max(a[1], b[1]) < min(a[3], b[3]) for idx, a in enumerate(col_bounds) for b in col_bounds[idx + 1 :]
+    )
+    if not has_side_by_side:
+        return _emit_band(main)
+
+    # A line spans columns if it horizontally overlaps >= 2 distinct columns.
+    spanning: list[int] = []
+    for i in main:
+        eb = eff[i]
+        overlaps = sum(1 for cx0, _, cx1, _ in col_bounds if min(eb[2], cx1) - max(eb[0], cx0) > 0.2 * hm)
+        if overlaps >= 2:
+            spanning.append(i)
+    if not spanning:
+        return _emit_band(main)
+
+    spanning.sort(key=lambda i: ((eff[i][1] + eff[i][3]) / 2, -eff[i][2]))
+    span_set = set(spanning)
+    remaining = [i for i in main if i not in span_set]
+
+    flow: list[int] = []
+    for s in spanning:
+        sy = (eff[s][1] + eff[s][3]) / 2
+        before = [i for i in remaining if (eff[i][1] + eff[i][3]) / 2 < sy]
+        if before:
+            before_set = set(before)
+            remaining = [i for i in remaining if i not in before_set]
+            flow.extend(_emit_band(before))
+        flow.append(s)
+        if s in left_of:
+            flow.append(left_of[s])
+    if remaining:
+        flow.extend(_emit_band(remaining))
+    return flow
+
+
+def _order(ids, boxes, texts, roles, pairs, hm) -> list[int]:
+    """Reading order per page:
+    Header -> Matn (RTL columns) -> Sharh/Body/Headings/Poetry (with tables & figure text inline)
+    -> Marginalia (RTL columns) -> Footnotes (numbered or RTL columns) -> Page numbers.
+    """
+    left_of = dict(pairs)
+
+    # Classical matn layer comes first on the page before its sharh commentary,
+    # keeping any chapter/section headings printed above the matn box ahead of it.
+    matn_ids = [i for i in ids if roles[i] == Role.MATN and i not in left_of.values()]
+    matn_flow: list[int] = []
+    for col in columns(matn_ids, boxes, hm):
+        for i in sorted(col, key=lambda i: boxes[i][1]):
+            matn_flow.append(i)
+            if i in left_of:
+                matn_flow.append(left_of[i])
+
+    pre_matn_headings: list[int] = []
+    if matn_ids:
+        matn_top = min(boxes[i][1] for i in matn_ids)
+        pre_matn_headings = sorted(
+            (i for i in ids if roles[i] == Role.HEADING and boxes[i][3] <= matn_top + 0.25 * hm),
+            key=lambda i: (boxes[i][1], -boxes[i][2]),
+        )
+    pre_set = set(pre_matn_headings)
+
+    # Only keep headers genuinely sitting above body/heading text; any header below joins vertical flow.
+    first_content_y = min(
+        (boxes[i][1] for i in ids if roles[i] in (*FLOWING, Role.MATN)),
+        default=float("inf"),
+    )
+    raw_headers = [i for i in ids if roles[i] == Role.HEADER]
+    header = sorted(
+        (i for i in raw_headers if boxes[i][1] <= first_content_y + 0.3 * hm),
+        key=lambda i: (boxes[i][1], -boxes[i][2]),
+    )
+    late_headers = [i for i in raw_headers if i not in header]
+
+    main = [
+        i for i in ids if (roles[i] in FLOWING or i in late_headers) and i not in left_of.values() and i not in pre_set
+    ]
+    flow = _order_flow(main, boxes, hm, left_of)
+    for kind in (Role.TABLE, Role.FIGURE_TEXT):
+        all_kind = [i for i in ids if roles[i] == kind]
+        for block in _split_vertical_blocks(all_kind, boxes, hm):
+            seq = [i for row in rows(block, boxes, hm) for i in sorted(row, key=lambda i: -boxes[i][2])]
+            y0 = min(boxes[i][1] for i in block)
+            at = next((k for k, i in enumerate(flow) if boxes[i][1] > y0 and roles[i] != Role.CAPTION), len(flow))
+            flow[at:at] = seq
+    marginalia = [
+        i
+        for col in columns([i for i in ids if roles[i] == Role.MARGINALIA], boxes, hm)
+        for i in sorted(col, key=lambda i: boxes[i][1])
+    ]
+    notes = [
+        i
+        for col in columns([i for i in ids if roles[i] == Role.FOOTNOTE], boxes, hm)
+        for i in sorted(col, key=lambda i: boxes[i][1])
+    ]
+    notes = _by_note_number(notes, texts)
+    numbers = [i for i in ids if roles[i] == Role.PAGE_NUMBER]
+    return header + pre_matn_headings + matn_flow + flow + marginalia + notes + numbers

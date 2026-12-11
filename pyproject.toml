@@ -1,0 +1,78 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "waraqa"
+dynamic = ["version"]
+description = "Arabic OCR for modern and classical (turath) printed books: 24 MB CPU ONNX reader + PDF to EPUB, DOCX, Markdown, HTML and searchable PDF"
+readme = "README.md"
+license = "Apache-2.0"
+requires-python = ">=3.10"
+authors = [{ name = "iEasyBooks / Waraqa Contributors" }]
+keywords = [
+    "ocr",
+    "arabic",
+    "turath",
+    "text-recognition",
+    "onnx",
+    "epub",
+    "pdf",
+    "layout-analysis",
+    "tashkeel",
+]
+classifiers = [
+    "Programming Language :: Python :: 3",
+    "Operating System :: OS Independent",
+    "Natural Language :: Arabic",
+    "Topic :: Scientific/Engineering :: Image Recognition",
+]
+dependencies = [
+    "fonttools",
+    "huggingface_hub",
+    "numpy",
+    "onnxruntime",
+    "opencv-python-headless",
+    "pikepdf",
+    "pillow",
+    "pyclipper",
+    "pypdfium2",
+]
+
+[project.urls]
+Homepage = "https://github.com/ieasybooks/waraqa"
+Repository = "https://github.com/ieasybooks/waraqa"
+Models = "https://huggingface.co/ieasybooks-org/waraqa"
+Issues = "https://github.com/ieasybooks/waraqa/issues"
+
+[project.optional-dependencies]
+test = ["pytest"]
+dev = ["pytest", "ruff"]
+data = ["pyarrow", "rapidfuzz"]
+train = [
+    "torch",
+    "torchvision",
+    "safetensors",
+    "onnx",
+    "onnxscript",
+    "transformers",
+    "accelerate",
+]
+
+[project.scripts]
+waraqa = "waraqa.cli:main"
+
+[tool.hatch.version]
+path = "src/waraqa/__init__.py"
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "SIM"]
+ignore = ["B905"]  # zip() is used on equal-length and deliberately shifted sequences alike
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]

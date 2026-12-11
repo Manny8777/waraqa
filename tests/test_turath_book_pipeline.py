@@ -1,0 +1,833 @@
+"""Tests for Arabic book pipeline: classical turath roles, reading order, exports, TOC, rhyme, and rules."""
+
+from __future__ import annotations
+
+import xml.etree.ElementTree as ET
+import zipfile
+from pathlib import Path
+
+import numpy as np
+
+from waraqa.book import rules
+from waraqa.book.book_rules import fix_book
+from waraqa.book.convert import build_outputs
+from waraqa.book.couplets import N_FEATURES, N_PAIRWISE
+from waraqa.book.couplets import features as couplet_features
+from waraqa.book.export import blocks, docx_bytes, heading_levels, markdown
+from waraqa.book.footnotes import apply_separator_rule
+from waraqa.book.layout_detector import Region
+from waraqa.book.page import Asset, Line, Page
+from waraqa.book.render import BookRenderer
+from waraqa.book.roles import Role
+from waraqa.book.toc import table_of_contents
+
+
+def _sample_turath_page(name: str = "p0001") -> Page:
+    # Vertical layout: Header -> Matn -> Sharh -> Marginalia (left column) -> Footnote -> Page number
+    boxes = [
+        (350, 30, 650, 55),  # 0: running header
+        (280, 100, 920, 140),  # 1: matn line 1
+        (280, 150, 920, 190),  # 2: matn line 2
+        (280, 240, 920, 275),  # 3: sharh heading
+        (280, 300, 920, 335),  # 4: sharh line 1
+        (280, 345, 920, 380),  # 5: sharh line 2
+        (50, 120, 240, 150),  # 6: marginalia line 1
+        (50, 160, 240, 190),  # 7: marginalia line 2
+        (280, 820, 920, 845),  # 8: footnote 1
+        (480, 930, 520, 955),  # 9: page number
+    ]
+    texts = [
+        "شرح ابن عقيل على ألفية ابن مالك",
+        "قَالَ الْمُصَنِّفُ ؒ: وَأَقْسَامُ الْكَلَامِ ثَلَاثَةٌ.",
+        "اسْمٌ وَفِعْلٌ وَحَرْفٌ جَاءَ لِمَعْنًى.",
+        "باب الكلام وما يتألف منه",
+        "قوله: وأقسام الكلام ثلاثة أي الكلمات التي يتألف منها الكلام.",
+        "وقد أشار ابن مالك إلى ذلك في ألفيته المشهورة.",
+        "قوله: بالاستقراء التام أي تتبع كلام العرب.",
+        "انظر حاشية الصبان ج١ ص٤٢.",
+        "(١) أخرجه البخاري في صحيحه رقم ١.",
+        "١٢",
+    ]
+    hints = {
+        0: Role.HEADER,
+        1: Role.MATN,
+        2: Role.MATN,
+        3: Role.HEADING,
+        4: Role.SHARH,
+        5: Role.SHARH,
+        6: Role.MARGINALIA,
+        7: Role.MARGINALIA,
+        8: Role.FOOTNOTE,
+        9: Role.PAGE_NUMBER,
+    }
+    lay = rules.layout(boxes, texts, width=1000, height=1000, hints=hints)
+    lines = [
+        Line(
+            box=b,
+            text=t,
+            visual=t[::-1],
+            role=lay.roles[i],
+            start=i in lay.starts,
+        )
+        for i, (b, t) in enumerate(zip(boxes, texts))
+    ]
+    return Page(name=name, width=1000, height=1000, lines=lines, order=lay.order, pairs=[], assets=[])
+
+
+def test_turath_reading_order_matn_before_sharh_before_marginalia_and_footnotes():
+    page = _sample_turath_page()
+    ordered_roles = [page.lines[i].role for i in page.order]
+    assert ordered_roles == [
+        Role.HEADER,
+        Role.MATN,
+        Role.MATN,
+        Role.HEADING,
+        Role.SHARH,
+        Role.SHARH,
+        Role.MARGINALIA,
+        Role.MARGINALIA,
+        Role.FOOTNOTE,
+        Role.PAGE_NUMBER,
+    ]
+    # JSON round-trip preserves new turath roles
+    restored = Page.from_dict(page.to_dict())
+    assert [ln.role for ln in restored.lines] == [ln.role for ln in page.lines]
+
+
+def test_turath_render_and_all_exports(tmp_path: Path):
+    page = _sample_turath_page()
+    # Add a small table with merged cell to verify Arabic table export too
+    page.assets.append(
+        Asset(
+            label="table",
+            box=(280, 420, 920, 560),
+            file="p0001_00_table.png",
+            score=0.95,
+            cells=[["العنوان الكامل"], ["المؤلف", "الكتاب"]],
+            spans=[[[1, 2]], [[1, 1], [1, 1]]],
+        )
+    )
+    (tmp_path / "assets").mkdir()
+    res = build_outputs([page], tmp_path, title="شرح تجريبي")
+
+    html = res.html.read_text(encoding="utf-8")
+    assert 'lang="ar" dir="rtl"' in html
+    assert '<blockquote class="matn">' in html
+    assert '<p class="sharh">' in html
+    assert '<aside class="margin">' in html
+    assert '<aside class="fn">' in html
+    assert 'colspan="2"' in html
+
+    md = res.markdown.read_text(encoding="utf-8")
+    assert "> **[متن]**" in md
+    assert "> **[حاشية]**" in md
+    assert "(١) أخرجه البخاري" in md
+
+    # Verify EPUB structure & Arabic metadata
+    with zipfile.ZipFile(res.epub) as z:
+        opf = z.read("OEBPS/content.opf").decode("utf-8")
+        assert "<dc:language>ar</dc:language>" in opf
+        assert 'page-progression-direction="rtl"' in opf
+        xhtml = z.read("OEBPS/p0000.xhtml").decode("utf-8")
+        assert 'xml:lang="ar" dir="rtl"' in xhtml
+        assert '<blockquote class="matn">' in xhtml
+
+    # Verify DOCX XML validity & Arabic/turath styles
+    with zipfile.ZipFile(res.docx) as z:
+        doc_xml = z.read("word/document.xml").decode("utf-8")
+        styles_xml = z.read("word/styles.xml").decode("utf-8")
+        core_xml = z.read("docProps/core.xml").decode("utf-8")
+        ET.fromstring(doc_xml)
+        ET.fromstring(styles_xml)
+        assert 'w:bidi="ar-SA"' in styles_xml
+        assert 'w:styleId="Matn"' in styles_xml
+        assert 'w:styleId="Marginalia"' in styles_xml
+        assert '<w:pStyle w:val="Matn"/>' in doc_xml
+        assert '<w:pStyle w:val="Marginalia"/>' in doc_xml
+        assert "<dc:language>ar</dc:language>" in core_xml
+
+
+def test_arabic_verse_rhyme_detection_qasida_and_prose():
+    qasida_texts = [
+        "عَلَى قَدْرِ أَهْلِ الْعَزْمِ تَأْتِي الْعَزَائِمُ",
+        "وَتَأْتِي عَلَى قَدْرِ الْكِرَامِ الْمَكَارِمُ",
+        "وَتَعْظُمُ فِي عَيْنِ الصَّغِيرِ صِغَارُهَا",
+        "وَتَصْغُرُ فِي عَيْنِ الْعَظِيمِ الْعَظَائِمُ",
+        "يُكَلِّفُ سَيْفُ الدَّوْلَةِ الْجَيْشَ هَمَّهُ",
+        "وَقَدْ عَجَزَتْ عَنْهُ الْجُيُوشُ الْخَضَارِمُ",
+        "وَيَطْلُبُ عِنْدَ النَّاسِ مَا عِنْدَ نَفْسِهِ",
+        "وَذَلِكَ مَا لَا تَدَّعِيهِ الضَّرَاغِمُ",
+    ]
+    pairs = [(0, 1), (2, 3), (4, 5), (6, 7)]
+    assert rules.is_verse(pairs, qasida_texts) is True
+
+    prose_texts = [
+        "بدأت الدراسة الميدانية في عام ألفين",
+        "واعتمد الباحثون على منهج وصفي دقيق",
+        "ثم جمعوا البيانات من المدارس المختلفة",
+        "وحللوا النتائج باستخدام الجداول الإحصائية",
+        "وقد أظهرت المقارنة فروقاً واضحة جداً",
+        "بين المجموعة الأولى والمجموعة الثانية هنا",
+        "وفي الختام أوصت اللجنة بتوسيع المشروع",
+        "ليشمل بقية المحافظات في المرحلة القادمة",
+    ]
+    assert rules.is_verse(pairs, prose_texts) is False
+
+
+def test_arabic_toc_hierarchy_and_book_rules():
+    pages = []
+    for k in range(4):
+        lines = [
+            Line((350, 30, 650, 55), "شَرْحُ ابْنِ عَقِيلٍ" if k % 2 == 0 else "سرح اٮن عٯىل", "", Role.BODY),
+            Line(
+                (250, 120, 750, 160),
+                f"كتاب الطهارة {k + 1}" if k == 0 else f"فصل في المسألة {k}",
+                "",
+                Role.HEADING,
+                start=True,
+            ),
+            Line((100, 220, 900, 260), "هذا نص عربي طويل في صلب الصفحة.", "", Role.BODY, start=True),
+            Line((350, 900, 650, 925), "المكتبة الوقفية www.waqfeya.net", "", Role.HEADING),
+        ]
+        pages.append(Page(f"p{k}", 1000, 1000, lines, [0, 1, 2, 3], [], []))
+
+    fix_book(pages)
+    # Running header matched across pages despite dot/tashkeel differences
+    assert all(p.lines[0].role == Role.HEADER for p in pages)
+    # Repeated Waqfeya credit stamp filtered out as OTHER
+    assert all(p.lines[3].role == Role.OTHER for p in pages)
+
+    renderer = BookRenderer()
+    chunks = renderer.render(pages)
+    toc = table_of_contents(renderer.headings, len(chunks))
+    assert toc[0].level == 1
+    assert toc[1].level == 2
+
+
+def test_separator_rule_preserves_marginalia_and_couplet_feature_shape():
+    # Grayscale page with a thin horizontal footnote separator at y=700
+    gray = np.full((1000, 800), 250, dtype=np.uint8)
+    gray[700:702, 500:720] = 10
+    boxes = [
+        (250, 100, 720, 140),  # matn
+        (250, 300, 720, 340),  # sharh
+        (40, 720, 200, 745),  # marginalia (below y=700, must STAY marginalia!)
+        (250, 730, 720, 755),  # footnote (shorter than body, below rule -> promoted to FOOTNOTE)
+    ]
+    roles = {0: Role.MATN, 1: Role.SHARH, 2: Role.MARGINALIA, 3: Role.BODY}
+    updated = apply_separator_rule(roles, boxes, gray)
+    assert updated[0] == Role.MATN
+    assert updated[2] == Role.MARGINALIA
+    assert updated[3] == Role.FOOTNOTE
+
+    # Couplet features must match book/couplets.onnx exact dimensions (59, 10) even with turath roles
+    lay = rules.layout(boxes, ["متن", "شرح", "حاشية", "(١) هامش"], 800, 1000, hints=roles)
+    regions = [
+        Region("matn", boxes[0], 0.9),
+        Region("sharh", boxes[1], 0.9),
+        Region("marginalia", boxes[2], 0.9),
+    ]
+    f, g = couplet_features(boxes, ["متن", "شرح", "حاشية", "(١) هامش"], 800, 1000, regions, lay)
+    assert f.shape == (4, N_FEATURES)
+    assert g.shape == (4, 4, N_PAIRWISE)
+    # Extra check: blocks/markdown/docx helpers stay consistent
+    b = blocks(['<blockquote class="matn">متن</blockquote><aside class="margin">حاشية</aside>'])
+    assert [x.kind for x in b] == ["matn", "marginalia"]
+    assert heading_levels([]) == {}
+    assert len(docx_bytes(b, {}, "اختبار", ".")) > 100
+    assert "**[متن]**" in markdown(b)
+
+
+def test_neighbor_safe_line_crop_prevents_vertical_bleed():
+    from waraqa.book.analyze import line_crop
+
+    gray = np.full((120, 400), 250, dtype=np.uint8)
+    # Two tightly-spaced lines: line A at y=20..40, line B at y=41..61
+    gray[24:36, 100:350] = 15
+    gray[45:57, 100:350] = 15
+    boxes = [(100.0, 20.0, 350.0, 40.0), (100.0, 41.0, 350.0, 61.0)]
+    crop_a = line_crop(gray, boxes[0], neighbors=boxes)
+    crop_b = line_crop(gray, boxes[1], neighbors=boxes)
+    # Bottom edge of crop_a and top edge of crop_b must be clean paper (no neighbor bleed)
+    assert crop_a[-1, :].min() > 200
+    assert crop_b[0, :].min() > 200
+
+
+def test_pipeline_guards_header_couplets_prose_table_and_english_fallback():
+    from waraqa.book.analyze import _couplets, _prose_seen_as_tables
+    from waraqa.book.english import looks_english, maybe_english
+
+    # 1. Header guard: a mis-tagged page_header below body lines stays in vertical order
+    boxes = [
+        (200, 50, 600, 90),  # top heading
+        (200, 120, 600, 160),  # body
+        (200, 260, 600, 300),  # late false page_header
+        (200, 350, 600, 390),  # body
+        (200, 900, 600, 940),  # bottom body (sets page span)
+    ]
+    hints = {0: Role.HEADING, 1: Role.BODY, 2: Role.HEADER, 3: Role.BODY, 4: Role.BODY}
+    lay = rules.layout(boxes, ["عنوان", "سطر أول", "سطر ثالث", "سطر رابع", "سطر خامس"], 800, 1000, hints=hints)
+    assert lay.order == [0, 1, 2, 3, 4]
+
+    # 2. Couplet guard: bilingual Arabic + French side-by-side lines must NOT pair as poetry
+    base = rules.Layout()
+    pairs = _couplets([(0, 1)], [Role.BODY, Role.BODY], base, ["كلية العلوم الاقتصادية", "Faculté des Sciences"])
+    assert pairs == []
+
+    # 3. False table guard: single-column full-width prose enclosed in a table box is demoted
+    prose_boxes = [(50.0, 100.0 + i * 50.0, 750.0, 135.0 + i * 50.0) for i in range(6)]
+    tbl_region = Region("table", (40.0, 90.0, 760.0, 420.0), 0.95)
+    assert id(tbl_region) in _prose_seen_as_tables([tbl_region], prose_boxes)
+
+    # 4. Accented French and low-confidence noisy Latin trigger English fallback
+    assert looks_english("République Algérienne Démocratique")
+    assert maybe_english("hreهعR ه صiظraوotه", confidence=0.51)
+    assert not maybe_english("الجمهورية الجزائرية الديمقراطية", confidence=0.95)
+
+
+def test_release_defaults_and_parallel_chunk_planning(tmp_path: Path):
+    from waraqa.book.convert import _plan_chunks
+    from waraqa.ocr import DEFAULT_VERSION, HUB_REPO, LINE_HEIGHT
+
+    assert HUB_REPO == "ieasybooks-org/waraqa"
+    assert DEFAULT_VERSION == "v1"
+    assert LINE_HEIGHT == 64
+
+    imgs = [tmp_path / f"p{i}.png" for i in range(3)]
+    for p in imgs:
+        p.write_bytes(b"")
+    tasks, total = _plan_chunks(imgs, pages=None)
+    assert total == 3
+    assert [idxs for _, _, idxs in tasks] == [[0], [1], [2]]
+
+
+def test_quantize_fp16_weights_restamps_version(tmp_path: Path):
+    import pytest
+
+    onnx = pytest.importorskip("onnx")
+    from onnx import TensorProto, helper, numpy_helper
+
+    from train.quantize import export_fp16_weights
+
+    w = np.random.default_rng(0).standard_normal((64, 64)).astype(np.float32)
+    init = numpy_helper.from_array(w, name="W")
+    x = helper.make_tensor_value_info("X", TensorProto.FLOAT, [1, 64])
+    y = helper.make_tensor_value_info("Y", TensorProto.FLOAT, [1, 64])
+    node = helper.make_node("MatMul", inputs=["X", "W"], outputs=["Y"])
+    graph = helper.make_graph([node], "tiny", [x], [y], [init])
+    model = helper.make_model(graph, opset_imports=[helper.make_opsetid("", 17)])
+    prop = model.metadata_props.add()
+    prop.key, prop.value = "version", "dev-draft"
+
+    src = tmp_path / "src.onnx"
+    dst = tmp_path / "dst.onnx"
+    onnx.save(model, str(src))
+    export_fp16_weights(src, dst, version="v1", min_elems=1024)
+
+    out = onnx.load(str(dst))
+    meta = {p.key: p.value for p in out.metadata_props}
+    assert meta["version"] == "v1"
+    assert dst.stat().st_size < src.stat().st_size
+
+
+def test_page_helpers_jsonl_txt_and_opt_in_page_breaks(tmp_path: Path):
+    import json
+    import zipfile
+
+    from waraqa.book.page import Source
+
+    p1 = Page(
+        name="book_p0050",
+        width=800,
+        height=1200,
+        lines=[
+            Line((250, 30, 550, 60), "كتاب الأم", "", Role.HEADER, False),
+            Line((80, 30, 140, 60), "٥٠", "", Role.PAGE_NUMBER, False),
+            Line((200, 120, 650, 160), "باب الطهارة", "", Role.HEADING, True),
+            Line((120, 200, 700, 240), "الماء طهور لا ينجسه شيء.", "", Role.MATN, True),
+            Line((420, 300, 700, 340), "قفا نبك من ذكرى حبيب ومنزل", "", Role.POETRY, True),
+            Line((100, 300, 380, 340), "بسقط اللوى بين الدخول فحومل", "", Role.POETRY, False),
+            Line((40, 420, 140, 460), "حاشية هامشية", "", Role.MARGINALIA, True),
+            Line((120, 960, 700, 1000), "بداية فقرة طويلة تمتد إلى الصفحة", "", Role.SHARH, True),
+            Line((120, 1060, 700, 1100), "(١) أخرجه البخاري.", "", Role.FOOTNOTE, True),
+        ],
+        order=list(range(9)),
+        pairs=[(4, 5)],
+        assets=[Asset("table", (120, 520, 700, 720), "t1.png", 0.9, cells=[["أ", "ب"], ["١", "٢"]])],
+        source=Source("book.pdf", 49, 2.0, True, False),
+    )
+    p2 = Page(
+        name="book_p0051",
+        width=800,
+        height=1200,
+        lines=[
+            Line((250, 30, 550, 60), "كتاب الأم", "", Role.HEADER, False),
+            Line((80, 30, 140, 60), "٥١", "", Role.PAGE_NUMBER, False),
+            Line((120, 140, 700, 180), "التالية دون انقطاع في المعنى.", "", Role.SHARH, False),
+        ],
+        order=[0, 1, 2],
+        pairs=[],
+        assets=[],
+        source=Source("book.pdf", 50, 2.0, True, False),
+    )
+
+    # 1. Page helpers
+    assert p1.page_number == 50
+    assert p1.printed_page == "٥٠"
+    assert "كتاب الأم" not in p1.text
+    assert "كتاب الأم" in p1.plain_text(include_headers=True)
+    assert "أ | ب" in p1.text
+    parts = p1.parts()
+    assert parts["headers"] == ["كتاب الأم"]
+    assert parts["headings"] == ["باب الطهارة"]
+    assert parts["matn"] == ["الماء طهور لا ينجسه شيء."]
+    assert parts["poetry"] == [["قفا نبك من ذكرى حبيب ومنزل", "بسقط اللوى بين الدخول فحومل"]]
+    assert parts["marginalia"] == ["حاشية هامشية"]
+    assert parts["footnotes"] == ["(١) أخرجه البخاري."]
+    assert parts["tables"] == [[["أ", "ب"], ["١", "٢"]]]
+
+    # 2. Default mode (page_breaks=False): flowing DOCX/MD, strict JSONL + configurable TXT
+    out_flow = tmp_path / "flow"
+    out_flow.mkdir()
+    res_flow = build_outputs(
+        [Page.from_dict(p1.to_dict()), Page.from_dict(p2.to_dict())],
+        out_flow,
+        "كتاب تجريبي",
+        page_separator="=== [{page}/{printed_page}] ===",
+    )
+    assert res_flow.jsonl and res_flow.jsonl.exists()
+    assert res_flow.text and res_flow.text.exists()
+
+    records = [json.loads(ln) for ln in res_flow.jsonl.read_text(encoding="utf-8").splitlines()]
+    assert [r["page"] for r in records] == [50, 51]
+    assert [r["printed_page"] for r in records] == ["٥٠", "٥١"]
+    assert "بداية فقرة طويلة" in records[0]["text"]
+    assert "التالية دون انقطاع" not in records[0]["text"]
+    assert "التالية دون انقطاع" in records[1]["text"]
+
+    txt = res_flow.text.read_text(encoding="utf-8")
+    assert "=== [50/٥٠] ===" in txt and "=== [51/٥١] ===" in txt
+
+    md_flow = res_flow.markdown.read_text(encoding="utf-8")
+    assert "<!-- page" not in md_flow
+    assert "بداية فقرة طويلة تمتد إلى الصفحة التالية دون انقطاع" in md_flow
+    with zipfile.ZipFile(res_flow.docx) as z:
+        doc_xml = z.read("word/document.xml").decode("utf-8")
+    assert '<w:br w:type="page"/>' not in doc_xml
+
+    # 3. Opt-in page_breaks=True: strict physical pages in MD, DOCX, HTML, and EPUB
+    out_strict = tmp_path / "strict"
+    out_strict.mkdir()
+    res_strict = build_outputs(
+        [Page.from_dict(p1.to_dict()), Page.from_dict(p2.to_dict())],
+        out_strict,
+        "كتاب تجريبي",
+        page_breaks=True,
+        page_separator="",
+    )
+    md_strict = res_strict.markdown.read_text(encoding="utf-8")
+    assert "<!-- page 50 -->" in md_strict
+    assert "---\n\n<!-- page 51 -->" in md_strict
+    assert "بداية فقرة طويلة تمتد إلى الصفحة التالية" not in md_strict
+
+    html_strict = res_strict.html.read_text(encoding="utf-8")
+    assert 'data-page="50"' in html_strict and 'data-page="51"' in html_strict
+
+    with zipfile.ZipFile(res_strict.docx) as z:
+        doc_xml_strict = z.read("word/document.xml").decode("utf-8")
+    assert doc_xml_strict.count('<w:br w:type="page"/>') == 1
+
+    with zipfile.ZipFile(res_strict.epub) as z:
+        ep1 = z.read("OEBPS/p0000.xhtml").decode("utf-8")
+        ep2 = z.read("OEBPS/p0001.xhtml").decode("utf-8")
+    assert "بداية فقرة طويلة" in ep1 and "التالية دون انقطاع" not in ep1
+    assert "التالية دون انقطاع" in ep2 and "بداية فقرة طويلة" not in ep2
+
+    # Empty page_separator omits separator banner cleanly
+    assert "--- ص" not in res_strict.text.read_text(encoding="utf-8")
+
+
+def _make_pdf_page(pdf, width: float, height: float, content: bytes = b"", *, add_helvetica: bool = False):
+    import pikepdf
+
+    resources = pikepdf.Dictionary()
+    if add_helvetica:
+        resources["/Font"] = pikepdf.Dictionary(
+            {
+                "/F1": pikepdf.Dictionary(
+                    {
+                        "/Type": pikepdf.Name.Font,
+                        "/Subtype": pikepdf.Name.Type1,
+                        "/BaseFont": pikepdf.Name.Helvetica,
+                    }
+                )
+            }
+        )
+    page = pikepdf.Dictionary(
+        {
+            "/Type": pikepdf.Name.Page,
+            "/MediaBox": [0, 0, width, height],
+            "/Resources": resources,
+        }
+    )
+    if content:
+        page["/Contents"] = pdf.make_stream(content)
+    pdf.pages.append(pikepdf.Page(page))
+
+
+def test_searchable_pdf_preserves_digital_pages_in_mixed_pdf(tmp_path: Path):
+    import pikepdf
+    import pypdfium2 as pdfium
+
+    from waraqa.book.page import Source
+    from waraqa.book.searchable_pdf import write_searchable_pdf
+
+    src_pdf = tmp_path / "mixed.pdf"
+    with pikepdf.Pdf.new() as pdf:
+        _make_pdf_page(pdf, 600, 800)  # page 0: scan
+        _make_pdf_page(
+            pdf,
+            600,
+            800,
+            b"BT /F1 18 Tf 72 700 Td (Digital Middle Page Kept Intact) Tj ET",
+            add_helvetica=True,
+        )  # page 1: digital text
+        _make_pdf_page(pdf, 600, 800)  # page 2: scan
+        pdf.save(src_pdf)
+
+    pages = [
+        Page(
+            "p0001",
+            600,
+            800,
+            [Line((100, 100, 500, 140), "صفحة أولى ممسوحة", "ةحوسمم ىلوأ ةحفص", Role.BODY)],
+            [0],
+            [],
+            [],
+            source=Source(str(src_pdf), 0, 1.0, has_text=False, scan=True),
+        ),
+        Page(
+            "p0002",
+            600,
+            800,
+            [
+                Line(
+                    (100, 100, 500, 140),
+                    "Digital Middle Page Kept Intact",
+                    "Digital Middle Page Kept Intact",
+                    Role.BODY,
+                )
+            ],
+            [0],
+            [],
+            [],
+            source=Source(str(src_pdf), 1, 1.0, has_text=True, scan=False),
+        ),
+        Page(
+            "p0003",
+            600,
+            800,
+            [Line((100, 100, 500, 140), "صفحة ثالثة ممسوحة", "ةحوسمم ةثلاث ةحفص", Role.BODY)],
+            [0],
+            [],
+            [],
+            source=Source(str(src_pdf), 2, 1.0, has_text=False, scan=True),
+        ),
+    ]
+    out_pdf = tmp_path / "searchable.pdf"
+    written = write_searchable_pdf(pages, tmp_path, out_pdf)
+    assert written == 3
+
+    doc = pdfium.PdfDocument(out_pdf)
+    try:
+        assert len(doc) == 3
+        p0_text = doc[0].get_textpage().get_text_bounded()
+        p1_text = doc[1].get_textpage().get_text_bounded()
+        p2_text = doc[2].get_textpage().get_text_bounded()
+    finally:
+        doc.close()
+
+    assert "أولى" in p0_text or "صفحة" in p0_text
+    assert "Digital Middle Page Kept Intact" in p1_text
+    assert "ثالثة" in p2_text or "صفحة" in p2_text
+
+
+def test_searchable_pdf_preserves_visible_text_and_strips_old_invisible_ocr(tmp_path: Path):
+    import pikepdf
+    import pypdfium2 as pdfium
+
+    from waraqa.book.page import Source
+    from waraqa.book.searchable_pdf import write_searchable_pdf
+
+    src_pdf = tmp_path / "overlay.pdf"
+    stream = (
+        b"BT 0 Tr /F1 16 Tf 72 740 Td (VisibleHeaderStamp) Tj ET\n"
+        b"BT 3 Tr /F1 12 Tf 72 600 Td (StaleInvisibleOCR) Tj ET\n"
+        b"BT 0 Tr /F1 14 Tf 72 480 Td (MixedVisibleText) Tj 3 Tr 0 -24 Td (MixedInvisibleOCR) Tj ET\n"
+    )
+    with pikepdf.Pdf.new() as pdf:
+        _make_pdf_page(pdf, 600, 800, stream, add_helvetica=True)
+        pdf.save(src_pdf)
+
+    page = Page(
+        "p0001",
+        600,
+        800,
+        [Line((100, 200, 480, 240), "نص عربي حديث", "ثيدح يبرع صن", Role.BODY)],
+        [0],
+        [],
+        [],
+        source=Source(str(src_pdf), 0, 1.0, has_text=False, scan=True),
+    )
+    out_pdf = tmp_path / "out.pdf"
+    assert write_searchable_pdf([page], tmp_path, out_pdf) == 1
+
+    doc = pdfium.PdfDocument(out_pdf)
+    try:
+        extracted = doc[0].get_textpage().get_text_bounded()
+    finally:
+        doc.close()
+
+    assert "VisibleHeaderStamp" in extracted
+    assert "MixedVisibleText" in extracted
+    assert "StaleInvisibleOCR" not in extracted
+    assert "MixedInvisibleOCR" not in extracted
+    assert "عربي" in extracted or "حديث" in extracted
+
+
+def test_searchable_pdf_rotation_maps_90_and_270_boxes_to_page_coordinates(tmp_path: Path):
+    import pikepdf
+    import pypdfium2 as pdfium
+
+    from waraqa.book.page import Source
+    from waraqa.book.searchable_pdf import write_searchable_pdf
+
+    src_pdf = tmp_path / "rotated.pdf"
+    with pikepdf.Pdf.new() as pdf:
+        _make_pdf_page(pdf, 600, 800)
+        _make_pdf_page(pdf, 600, 800)
+        pdf.save(src_pdf)
+
+    pages = [
+        Page(
+            "p0001",
+            800,
+            600,
+            [Line((100, 80, 500, 120), "بسم الله الرحمن الرحيم", "ميحرلا نمحرلا هللا مسب", Role.BODY)],
+            [0],
+            [],
+            [],
+            source=Source(str(src_pdf), 0, 1.0, has_text=False, scan=True),
+            rotation=90,
+        ),
+        Page(
+            "p0002",
+            800,
+            600,
+            [Line((100, 80, 500, 120), "الحمد لله رب العالمين", "نيملاعلا بر هلل دمحلا", Role.BODY)],
+            [0],
+            [],
+            [],
+            source=Source(str(src_pdf), 1, 1.0, has_text=False, scan=True),
+            rotation=270,
+        ),
+    ]
+    out_pdf = tmp_path / "rotated_searchable.pdf"
+    assert write_searchable_pdf(pages, tmp_path, out_pdf) == 2
+
+    doc = pdfium.PdfDocument(out_pdf)
+    try:
+        for idx in range(2):
+            tp = doc[idx].get_textpage()
+            n_chars = tp.count_chars()
+            assert n_chars >= 10
+            xs, ys = [], []
+            for k in range(n_chars):
+                left, bottom, right, top = tp.get_charbox(k)
+                if right > left or top > bottom:
+                    assert -5 <= left <= 605 and -5 <= right <= 605
+                    assert -5 <= bottom <= 805 and -5 <= top <= 805
+                    xs.extend([left, right])
+                    ys.extend([bottom, top])
+            # Rotated horizontal line spans far more along PDF y-axis than PDF x-axis
+            assert (max(ys) - min(ys)) > 2.0 * (max(xs) - min(xs))
+    finally:
+        doc.close()
+
+
+def test_credit_filter_preserves_arabic_scholarly_headings_and_prose():
+    pages = []
+    for k in range(3):
+        lines = [
+            Line((120, 100, 880, 140), f"تمهيد الصفحة رقم {k + 1} من المبحث.", "", Role.BODY, start=True),
+            Line((200, 180, 800, 220), "جمع المؤنث السالم", "", Role.HEADING, start=True),
+            Line((200, 250, 800, 290), "تحقيق المناط في الفروع", "", Role.HEADING, start=True),
+            Line((120, 320, 880, 360), "تعليق الطلاق على شرط مستقبل.", "", Role.BODY, start=True),
+            Line((200, 390, 800, 430), "ترجمة الراوي وتوثيقه", "", Role.HEADING, start=True),
+            Line((120, 460, 880, 500), "تخريج الحديث في الصحيحين.", "", Role.BODY, start=True),
+            Line((250, 520, 750, 560), "تحقيق: د. محمد عبد الله", "", Role.BODY, start=True),
+            Line((300, 900, 700, 930), "الناشر: دار الكتب العلمية", "", Role.BODY),
+            Line((300, 945, 700, 975), "المكتبة الوقفية www.waqfeya.net", "", Role.HEADING),
+        ]
+        pages.append(Page(f"p{k}", 1000, 1000, lines, list(range(len(lines))), [], []))
+
+    fix_book(pages)
+    for p in pages:
+        assert p.lines[1].role == Role.HEADING  # جمع المؤنث السالم preserved as heading
+        assert p.lines[2].role == Role.HEADING  # تحقيق المناط preserved as heading
+        assert p.lines[3].role == Role.BODY  # تعليق الطلاق preserved
+        assert p.lines[4].role == Role.HEADING  # ترجمة الراوي preserved as heading
+        assert p.lines[5].role == Role.BODY  # تخريج الحديث preserved
+        assert p.lines[6].role == Role.BODY  # mid-page editorial credit not deleted
+        assert p.lines[7].role == Role.OTHER  # repeated bottom-edge publisher stamp filtered
+        assert p.lines[8].role == Role.OTHER  # repeated scanner/web stamp filtered
+
+
+def test_two_column_portrait_with_spanning_heading_preserves_column_order():
+    boxes = [
+        (150, 80, 850, 130),  # 0: spanning heading 1
+        (540, 180, 900, 215),  # 1: right col 1 line 1
+        (540, 235, 900, 270),  # 2: right col 1 line 2
+        (540, 290, 900, 325),  # 3: right col 1 line 3
+        (100, 180, 460, 215),  # 4: left col 1 line 1
+        (100, 235, 460, 270),  # 5: left col 1 line 2
+        (100, 290, 460, 325),  # 6: left col 1 line 3
+        (150, 380, 850, 430),  # 7: spanning heading 2
+        (540, 480, 900, 515),  # 8: right col 2 line 1
+        (540, 535, 900, 570),  # 9: right col 2 line 2
+        (100, 480, 460, 515),  # 10: left col 2 line 1
+        (100, 535, 460, 570),  # 11: left col 2 line 2
+    ]
+    texts = [
+        "الباب الأول في الأصول",
+        "بدأت الدراسة الفقهية بمراجعة النصوص",
+        "واعتمد المصنف على منهج مقارن دقيق",
+        "ثم استعرض أقوال الفقهاء في المسألة",
+        "وحلل الأدلة من الكتاب والسنة بوضوح",
+        "وقد أظهرت المقارنة فروقاً منهجية مهمة",
+        "بين المذهب الأول والمذهب الثاني هنا",
+        "الباب الثاني في الفروع",
+        "وفي هذا القسم تفصيل لأحكام المعاملات",
+        "مع بيان شروط الصحة وأركان العقد",
+        "كما تضمن الباب نماذج عملية مختارة",
+        "تساعد القارئ على فهم التطبيقات المعاصرة",
+    ]
+    hints = {0: Role.HEADING, 7: Role.HEADING} | {i: Role.BODY for i in range(12) if i not in (0, 7)}
+    lay = rules.layout(boxes, texts, width=1000, height=1400, hints=hints)
+    assert lay.order == [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+
+
+def test_convert_unique_page_ids_and_xml_safe_assets_for_special_filenames(tmp_path: Path, monkeypatch):
+    import importlib
+    import json
+
+    import pikepdf
+    from PIL import Image
+
+    from waraqa.book.analyze import AnalyzedPage, _safe_asset_stem
+
+    conv = importlib.import_module("waraqa.book.convert")
+
+    # 1. Colliding PDFs in different folders + tricky filename with &, #, spaces
+    vol1 = tmp_path / "vol1"
+    vol2 = tmp_path / "vol2"
+    vol1.mkdir()
+    vol2.mkdir()
+    long_stem = "كتاب_فقهي_طويل_جدا_جدا_جدا_جدا_للبحث_والمقارنة"
+    pdf1 = vol1 / f"{long_stem}_جزء1.pdf"
+    pdf2 = vol2 / f"{long_stem}_جزء2.pdf"
+    for p in (pdf1, pdf2):
+        with pikepdf.Pdf.new() as doc:
+            _make_pdf_page(doc, 400, 600)
+            doc.save(p)
+    tricky_img = tmp_path / 'A & B "test" #1.png'
+    Image.new("RGB", (200, 300), "white").save(tricky_img)
+
+    counter = {"n": 0}
+
+    def fake_analyze(models, name, image, source=None):
+        counter["n"] += 1
+        idx = counter["n"]
+        stem = _safe_asset_stem(name)
+        asset_file = f"{stem}_00_picture.png"
+        crop = Image.new("RGB", (40, 40), (200, 100, 50))
+        page = Page(
+            name=name,
+            width=image.width,
+            height=image.height,
+            lines=[Line((20, 20, 180, 50), f"محتوى فريد رقم {idx}", "", Role.BODY, start=True)],
+            order=[0],
+            pairs=[],
+            assets=[Asset("picture", (20, 80, 120, 160), asset_file, 0.95)],
+            source=source,
+        )
+        return AnalyzedPage(page=page, crops={asset_file: crop})
+
+    monkeypatch.setattr(conv, "analyze_page", fake_analyze)
+    out_dir = tmp_path / "out"
+    res = conv.convert([pdf1, pdf2, tricky_img], out_dir, models=object())
+
+    # Distinct sequential page IDs -> zero overwrites across colliding inputs
+    assert [p.name for p in res.pages] == ["p0001", "p0002", "p0003"]
+    assert sorted(p.name for p in (out_dir / "pages").glob("*.json")) == ["p0001.json", "p0002.json", "p0003.json"]
+    records = [json.loads(ln) for ln in res.jsonl.read_text(encoding="utf-8").splitlines()]
+    assert [r["text"] for r in records] == ["محتوى فريد رقم 1", "محتوى فريد رقم 2", "محتوى فريد رقم 3"]
+
+    # 2. Defense-in-depth: raw hand-crafted asset name with &, ", # still produces valid EPUB & DOCX XML
+    raw_asset_name = 'fig & "quote" #1.png'
+    raw_dir = tmp_path / "raw_out"
+    (raw_dir / "assets").mkdir(parents=True)
+    Image.new("RGB", (32, 32), "blue").save(raw_dir / "assets" / raw_asset_name)
+    raw_page = Page(
+        name="raw1",
+        width=400,
+        height=600,
+        lines=[Line((20, 20, 300, 50), "نص مع صورة", "", Role.BODY, start=True)],
+        order=[0],
+        pairs=[],
+        assets=[Asset("picture", (20, 80, 200, 200), raw_asset_name, 0.9)],
+    )
+    raw_res = build_outputs([raw_page], raw_dir, title='كتاب & "اختبار"')
+    with zipfile.ZipFile(raw_res.epub) as z:
+        for member in z.namelist():
+            if member.endswith((".xhtml", ".opf", ".xml")):
+                ET.fromstring(z.read(member).decode("utf-8"))
+    with zipfile.ZipFile(raw_res.docx) as z:
+        assert "word/media/image1.png" in z.namelist()
+        for member in z.namelist():
+            if member.endswith((".xml", ".rels")):
+                ET.fromstring(z.read(member).decode("utf-8"))
+
+
+def test_benchmark_pages_missing_guard_and_train_empty_val_guard(tmp_path: Path):
+    import json
+
+    import pytest
+
+    from eval import benchmark
+
+    pred_dir = tmp_path / "pred"
+    truth_dir = tmp_path / "truth"
+    (pred_dir / "pages").mkdir(parents=True)
+    truth_dir.mkdir()
+
+    # Empty truth dir -> exit code 2
+    assert benchmark.main(["pages", "--pred-dir", str(pred_dir), "--truth-dir", str(truth_dir)]) == 2
+
+    # 2 truth pages, only 1 predicted -> exit code 1 unless --allow-missing
+    (truth_dir / "p1.txt").write_text("السلام عليكم", encoding="utf-8")
+    (truth_dir / "p2.txt").write_text("ورحمة الله", encoding="utf-8")
+    (pred_dir / "pages" / "p1.json").write_text(
+        json.dumps({"order": [0], "lines": [{"text": "السلام عليكم", "role": "body"}]}, ensure_ascii=False),
+        encoding="utf-8",
+    )
+    assert benchmark.main(["pages", "--pred-dir", str(pred_dir), "--truth-dir", str(truth_dir)]) == 1
+    assert benchmark.main(["pages", "--pred-dir", str(pred_dir), "--truth-dir", str(truth_dir), "--allow-missing"]) == 0
+
+    # train/reader.py evaluate_lines rejects empty val list (instead of returning fake 0.0% CER)
+    pytest.importorskip("torch")
+    from train.reader import Reader, evaluate_lines
+
+    tiny = Reader(n_classes=10, d=32, layers=1, heads=2, line_height=32)
+    with pytest.raises(ValueError, match="at least one validation sample"):
+        evaluate_lines(tiny, [], ["ا"], 32, "cpu", 1024)
