@@ -17,7 +17,7 @@ import numpy as np
 from PIL import Image
 
 from ..alphabet import ARABIC_WORD_RE, strip_diacritics
-from ..ocr import Waraqa
+from ..ocr import Waraqa, flatten_alpha, to_luma_image
 from . import rules
 from .couplets import CoupletModel
 from .english import EnglishReader, looks_english, maybe_english
@@ -99,12 +99,14 @@ class Detections:
 
 
 def analyze_page(models: Models, name: str, image: Image.Image, source: Source | None = None) -> AnalyzedPage:
-    gray = image.convert("L")
+    image = flatten_alpha(image)
+    gray = to_luma_image(image)
     gray, boxes, angle = _auto_orient(models, gray)
     det = detect(models, gray, boxes=boxes)
     result = build_page(name, gray, det, models.couplets, source, models.tables)
     result.page.rotation = angle
-    if image.mode != "L":
+    is_grayscale = image.mode in ("1", "L", "I", "F") or image.mode.startswith("I;16")
+    if not is_grayscale:
         colour = image.convert("RGB")
         if angle == 90:
             colour = colour.transpose(Image.Transpose.ROTATE_90)
@@ -194,6 +196,15 @@ def build_page(
         for i, (b, t, v, r) in enumerate(zip(det.boxes, det.texts, det.visuals, roles))
     ]
     assets, crops = _assets(name, gray, regions, det.boxes, det.texts, texty, tables)
+    # Every line suppressed as TABLE or FIGURE_TEXT must belong to a retained asset.
+    asset_boxes = {
+        Role.TABLE: [a.box for a in assets if a.label == "table"],
+        Role.FIGURE_TEXT: [a.box for a in assets if a.label == "picture"],
+    }
+    for line in lines:
+        boxes_for_role = asset_boxes.get(line.role)
+        if boxes_for_role is not None and not any(contains_center(box, line.box) for box in boxes_for_role):
+            line.role = Role.BODY
     _link_captions(assets, lines, height)
     page = Page(
         name=name,
@@ -237,11 +248,24 @@ def structure(
         roles = _drop_watermarks(roles, boxes, gray)
         _extend_code(roles, boxes, texts)
     pairs = _couplets(couplets.pairs(boxes, texts, width, height, regions, base), roles, base, texts)
+    paired_ids = {i for pair in pairs for i in pair}
+    starts = set(base.starts)
+    rejected_starts = {a for a, _ in base.pairs if a not in paired_ids}
+    starts -= rejected_starts
+    for i, role in enumerate(roles):
+        if role == Role.POETRY and i not in paired_ids:
+            roles[i] = Role.BODY
     for a, b in pairs:
         roles[a] = roles[b] = Role.POETRY
+        starts.add(a)
     if Role.MATN not in roles:
         roles = [Role.BODY if r == Role.SHARH else r for r in roles]
-    return PageStructure(roles=roles, order=base.order, starts=set(base.starts), pairs=pairs, entries=base.entries)
+    order_asset_boxes = {
+        Role.TABLE: [r.box for r in regions if r.label == "table" and r.score >= ASSET_MIN_SCORE],
+        Role.FIGURE_TEXT: [r.box for r in regions if r.label == "picture" and r.score >= ASSET_MIN_SCORE],
+    }
+    order = rules.order_page(boxes, texts, width, height, roles, pairs, base.entries, asset_boxes=order_asset_boxes)
+    return PageStructure(roles=roles, order=order, starts=starts, pairs=pairs, entries=base.entries)
 
 
 def _extend_code(roles: list[Role], boxes: list[Box], texts: list[str]) -> None:
@@ -347,7 +371,11 @@ def _read(models: Models, gray: np.ndarray, boxes: list[Box]) -> tuple[list[str]
 
 
 def _hint(box: Box, regions: list[Region]) -> Role:
-    hits = [r for r in regions if contains_center(r.box, box)]
+    hits = [
+        r
+        for r in regions
+        if contains_center(r.box, box) and not (r.label in ("picture", "table") and r.score < ASSET_MIN_SCORE)
+    ]
     if not hits:
         return Role.BODY
     return REGION_ROLE.get(min(hits, key=lambda r: area(r.box)).label, Role.OTHER)

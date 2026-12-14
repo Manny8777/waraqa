@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 import time
 from collections import Counter
@@ -26,6 +27,7 @@ from pathlib import Path
 from PIL import Image
 
 from waraqa.alphabet import base_text, normalize_label, strip_diacritics
+from waraqa.book._paths import _check_regular_read_target
 from waraqa.book.geometry import iou
 from waraqa.book.layout_detector import LayoutDetector
 from waraqa.ocr import Waraqa
@@ -89,6 +91,10 @@ class LineEvalReport:
 
 
 def evaluate_line_predictions(preds: list[str], truths: list[str], elapsed_sec: float = 0.0) -> LineEvalReport:
+    if not truths:
+        raise ValueError("truths must be non-empty")
+    if len(preds) != len(truths):
+        raise ValueError(f"prediction count ({len(preds)}) does not match truth count ({len(truths)})")
     strict_err = strict_tot = 0
     wer_err = wer_tot = 0
     nodiac_err = nodiac_tot = 0
@@ -204,7 +210,7 @@ def cmd_lines(args: argparse.Namespace) -> int:
     return 0
 
 
-def _resolve_prediction_index(pred_dir: Path) -> tuple[dict[str, Path], dict[str, Path], set[str]]:
+def _resolve_prediction_index(pred_dir: Path) -> tuple[dict[str, Path], dict[str, Path], set[str], bool]:
     """Map source stems and page IDs to prediction JSONs via ``manifest.json`` (or page JSON metadata)."""
     by_source: dict[str, Path] = {}
     by_id: dict[str, Path] = {}
@@ -223,26 +229,29 @@ def _resolve_prediction_index(pred_dir: Path) -> tuple[dict[str, Path], dict[str
             by_source[key] = path
 
     manifest_path = pred_dir / "manifest.json"
-    if manifest_path.exists():
-        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest_present = True
+    try:
+        os.lstat(manifest_path)
+    except FileNotFoundError:
+        manifest_present = False
+    if manifest_present:
+        _check_regular_read_target(manifest_path)
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
         for entry in manifest.get("pages", []):
             rel = entry.get("file") or (f"pages/{entry['id']}.json" if entry.get("id") else None)
             if not rel:
                 continue
             pred_path = pred_dir / rel
-            if not pred_path.exists():
-                continue
             page_id = entry.get("id")
             if page_id:
                 by_id[page_id] = pred_path
             _register_source(entry.get("source_name"), pred_path)
-            if entry.get("source_page") is None and entry.get("source_path"):
-                _register_source(Path(entry["source_path"]).stem, pred_path)
-        return by_source, by_id, ambiguous
+        return by_source, by_id, ambiguous, True
 
     pages_dir = pred_dir / "pages"
     if pages_dir.is_dir():
         for pred_path in sorted(pages_dir.glob("*.json")):
+            _check_regular_read_target(pred_path)
             by_id[pred_path.stem] = pred_path
             try:
                 data = json.loads(pred_path.read_text(encoding="utf-8"))
@@ -250,7 +259,7 @@ def _resolve_prediction_index(pred_dir: Path) -> tuple[dict[str, Path], dict[str
                 continue
             if isinstance(data, dict):
                 _register_source(data.get("source_name"), pred_path)
-    return by_source, by_id, ambiguous
+    return by_source, by_id, ambiguous, False
 
 
 def cmd_pages(args: argparse.Namespace) -> int:
@@ -259,20 +268,45 @@ def cmd_pages(args: argparse.Namespace) -> int:
     if not truth_files:
         print(f"error: no ground-truth *.txt files found in {args.truth_dir}", file=sys.stderr)
         return 2
-    by_source, by_id, ambiguous = _resolve_prediction_index(args.pred_dir)
+    by_source, by_id, ambiguous, has_manifest = _resolve_prediction_index(args.pred_dir)
+    stems = [truth_file.stem for truth_file in truth_files]
+    source_hits = sum(1 for s in stems if s in by_source or s in ambiguous)
+    id_hits = sum(1 for s in stems if s in by_id)
+    # Choose one consistent lookup namespace for the whole run; never mix source stems and artifact IDs.
+    if source_hits > 0:
+        lookup = by_source
+        use_source_ns = True
+    elif id_hits > 0:
+        lookup = by_id
+        use_source_ns = False
+    else:
+        lookup = by_source if by_source else by_id
+        use_source_ns = bool(by_source)
+
     err = tot = 0
     n = 0
     missing: list[str] = []
     ambiguous_hits: list[str] = []
+    duplicate_reuse: list[str] = []
+    used_preds: dict[tuple[int, int] | Path, str] = {}
     for truth_file in truth_files:
+        _check_regular_read_target(truth_file)
         stem = truth_file.stem
-        if stem in ambiguous:
+        if use_source_ns and stem in ambiguous:
             ambiguous_hits.append(stem)
             continue
-        pred_json = by_source.get(stem) or by_id.get(stem) or (args.pred_dir / "pages" / f"{stem}.json")
-        if not pred_json.exists():
+        pred_json = lookup.get(stem)
+        if pred_json is None and not has_manifest and not by_source:
+            pred_json = args.pred_dir / "pages" / f"{stem}.json"
+        if pred_json is None or not pred_json.exists():
             missing.append(stem)
             continue
+        st = _check_regular_read_target(pred_json)
+        pred_key: tuple[int, int] | Path = (st.st_dev, st.st_ino)
+        if pred_key in used_preds:
+            duplicate_reuse.append(f"{stem} (duplicates {used_preds[pred_key]} -> {pred_json.name})")
+            continue
+        used_preds[pred_key] = stem
         page = json.loads(pred_json.read_text(encoding="utf-8"))
         order = page["order"]
         lines = page["lines"]
@@ -280,8 +314,8 @@ def cmd_pages(args: argparse.Namespace) -> int:
             lines[i]["text"] for i in order if lines[i]["role"] not in ("header", "pagenum", "other", "figure_text")
         )
         truth_text = truth_file.read_text(encoding="utf-8")
-        p_norm = base_text(pred_text) if args.base_only else normalize_label(pred_text)
-        t_norm = base_text(truth_text) if args.base_only else normalize_label(truth_text)
+        p_norm = " ".join((base_text(pred_text) if args.base_only else normalize_label(pred_text)).split())
+        t_norm = " ".join((base_text(truth_text) if args.base_only else normalize_label(truth_text)).split())
         err += edit_distance(p_norm, t_norm)
         tot += len(t_norm)
         n += 1
@@ -291,6 +325,10 @@ def cmd_pages(args: argparse.Namespace) -> int:
     if ambiguous_hits:
         sample = ", ".join(ambiguous_hits[:5]) + ("..." if len(ambiguous_hits) > 5 else "")
         print(f"Ambiguous predictions ({len(ambiguous_hits)}): {sample}", file=sys.stderr)
+        return 1
+    if duplicate_reuse:
+        sample = ", ".join(duplicate_reuse[:5]) + ("..." if len(duplicate_reuse) > 5 else "")
+        print(f"Duplicate prediction mappings ({len(duplicate_reuse)}): {sample}", file=sys.stderr)
         return 1
     if missing:
         sample = ", ".join(missing[:5]) + ("..." if len(missing) > 5 else "")

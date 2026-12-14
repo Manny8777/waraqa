@@ -34,15 +34,18 @@ import argparse
 import base64
 import json
 import os
+import posixpath
 import re
 import time
 import urllib.request
+import xml.etree.ElementTree as ET
 import zipfile
 from dataclasses import dataclass
 from difflib import SequenceMatcher
 from html.parser import HTMLParser
 from pathlib import Path
 from typing import Protocol
+from urllib.parse import unquote
 
 import numpy as np
 from PIL import Image
@@ -159,16 +162,55 @@ class _TextExtractor(HTMLParser):
     def handle_starttag(self, tag: str, attrs) -> None:
         if tag in ("script", "style", "head", "title"):
             self._skip += 1
-        elif tag in ("p", "div", "br", "li", "h1", "h2", "h3", "h4", "tr"):
+        elif tag in ("p", "div", "br", "li", "h1", "h2", "h3", "h4", "h5", "h6", "tr", "blockquote", "dt", "dd"):
             self.chunks.append("\n")
+        elif tag in ("td", "th"):
+            self.chunks.append(" ")
 
     def handle_endtag(self, tag: str) -> None:
         if tag in ("script", "style", "head", "title") and self._skip > 0:
             self._skip -= 1
+        elif tag in ("td", "th"):
+            self.chunks.append(" ")
 
     def handle_data(self, data: str) -> None:
         if self._skip == 0:
             self.chunks.append(data)
+
+
+def _epub_spine_files(z: zipfile.ZipFile) -> list[str]:
+    """Return XHTML/HTML archive members in OPF ``<spine>`` reading order, falling back to sorted names."""
+    names = set(z.namelist())
+    try:
+        if "META-INF/container.xml" in names:
+            container = ET.fromstring(z.read("META-INF/container.xml"))
+            rootfile = next((el for el in container.iter() if el.tag.endswith("rootfile")), None)
+            opf_path = rootfile.attrib.get("full-path") if rootfile is not None else None
+            if opf_path and opf_path in names:
+                opf = ET.fromstring(z.read(opf_path))
+                opf_dir = posixpath.dirname(opf_path)
+                manifest: dict[str, tuple[str, str]] = {}
+                for el in opf.iter():
+                    if el.tag.endswith("item") and "id" in el.attrib and "href" in el.attrib:
+                        href = unquote(el.attrib["href"].split("#", 1)[0])
+                        rel = posixpath.normpath(posixpath.join(opf_dir, href)) if opf_dir else posixpath.normpath(href)
+                        manifest[el.attrib["id"]] = (rel, el.attrib.get("properties", ""))
+                ordered: list[str] = []
+                for el in opf.iter():
+                    if el.tag.endswith("itemref") and "idref" in el.attrib:
+                        entry = manifest.get(el.attrib["idref"])
+                        if entry is None:
+                            continue
+                        member, props = entry
+                        if "nav" in props.split():
+                            continue
+                        if member in names and member.lower().endswith((".xhtml", ".html", ".htm")):
+                            ordered.append(member)
+                if ordered:
+                    return ordered
+    except ET.ParseError:
+        pass
+    return sorted(n for n in z.namelist() if n.lower().endswith((".xhtml", ".html", ".htm")) and "nav" not in n.lower())
 
 
 def extract_digital_text(path: Path) -> str:
@@ -177,16 +219,13 @@ def extract_digital_text(path: Path) -> str:
         return normalize_label(path.read_text(encoding="utf-8"))
     parts: list[str] = []
     with zipfile.ZipFile(path) as z:
-        html_files = sorted(
-            n for n in z.namelist() if n.lower().endswith((".xhtml", ".html", ".htm")) and "nav" not in n.lower()
-        )
-        for name in html_files:
+        for name in _epub_spine_files(z):
             parser = _TextExtractor()
             parser.feed(z.read(name).decode("utf-8", errors="ignore"))
             parser.close()
             parts.append("".join(parser.chunks))
     raw = "\n".join(parts)
-    lines = [normalize_label(ln) for ln in raw.splitlines() if ln.strip()]
+    lines = [normalize_label(" ".join(ln.split())) for ln in raw.splitlines() if ln.strip()]
     return "\n".join(lines)
 
 
@@ -550,8 +589,11 @@ def filter_consensus_lines(
                 v_match, digital_words, digital_base_words, word_index
             )
             if epub_span is not None and epub_base_cer <= config.max_base_cer:
-                # Two independent sources (Gemini + digital book) agree on the base words -> trust strictly-printed ink
-                label = normalize_label(epub_span) if _cer(epub_span, v_match) <= 0.02 else normalize_label(v_match)
+                v_norm = normalize_label(v_match)
+                epub_norm = normalize_label(epub_span)
+                # Preserve unanimous printed ink when Stage-1 and Verifier agree identically; only borrow
+                # digital-edition spelling when the two visual readers disagree and the EPUB is a near-exact match.
+                label = epub_norm if s1_text != v_norm and _cer(epub_norm, v_norm) <= 0.02 else v_norm
                 source = "3way_printed"
                 stats["kept_3way"] += 1
 
@@ -574,6 +616,7 @@ def filter_consensus_lines(
 
 
 def cmd_prepare(args: argparse.Namespace) -> int:
+    pages_sel = parse_page_range(args.pages) if args.pages is not None else None
     work = args.work_dir
     (work / "pages").mkdir(parents=True, exist_ok=True)
     (work / "crops").mkdir(parents=True, exist_ok=True)
@@ -584,7 +627,6 @@ def cmd_prepare(args: argparse.Namespace) -> int:
     detector = TextLineDetector(lines_onnx)
     reader = _load_reader(args.reader)
 
-    pages_sel = parse_page_range(args.pages) if args.pages else None
     stage1_records: list[dict] = []
     page_images: list[tuple[str, Path]] = []
 

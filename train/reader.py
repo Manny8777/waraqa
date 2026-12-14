@@ -43,7 +43,7 @@ from waraqa.alphabet import (  # noqa: E402
     normalize_label,
     strip_diacritics,
 )
-from waraqa.bidi import logical_from_visual, starts_ltr, visual_label  # noqa: E402
+from waraqa.bidi import logical_from_visual, paragraph_base, visual_label  # noqa: E402
 from waraqa.ocr import (  # noqa: E402
     AUX_HUB_REPO,
     MAX_WIDTH,
@@ -296,11 +296,16 @@ def load_warm_start(
 # ---- data loading, streaming synthetic DataLoader & collation
 
 
+def ctc_min_steps(target_ids: list[int] | tuple[int, ...]) -> int:
+    """Minimum CTC time steps required to emit ``target_ids`` (including mandatory blanks between repeats)."""
+    return len(target_ids) + sum(a == b for a, b in zip(target_ids, target_ids[1:]))
+
+
 def encode_label(text: str, index: dict[str, int]) -> tuple[list[int], str] | None:
     norm = normalize_label(text)
     if not norm:
         return None
-    visual = visual_label(norm, base=0 if starts_ltr(norm) else 1)
+    visual = visual_label(norm, base=paragraph_base(norm))
     if any(ch not in index for ch in visual):
         return None
     return [index[ch] for ch in visual], norm
@@ -322,19 +327,20 @@ def load_tsv_lines(
             continue
         name, text = row.split("\t", 1)
         norm = normalize_label(text)
-        visual = visual_label(norm, base=0 if starts_ltr(norm) else 1)
+        visual = visual_label(norm, base=paragraph_base(norm))
         missing = {ch for ch in visual if ch not in index}
         if missing:
             for ch in missing:
                 unknown[ch] = unknown.get(ch, 0) + 1
             continue
         image = preprocess(folder / name, crop=crop, line_height=line_height, max_width=max_width)
-        if (image.shape[1] + 3) // 4 < len(visual) + 1:
+        target_ids = [index[ch] for ch in visual]
+        if (image.shape[1] + 3) // 4 < ctc_min_steps(target_ids):
             too_narrow += 1
             continue
         # Store compactly as uint8 ink (0..255) so 80k+ real lines fit easily in RAM
         ink_u8 = np.clip(np.rint(image * 255.0), 0, 255).astype(np.uint8)
-        lines.append((ink_u8, [index[ch] for ch in visual], norm))
+        lines.append((ink_u8, target_ids, norm))
     if unknown:
         top = "".join(sorted(unknown))
         print(f"[data] skipped lines with OOV chars in {folder}: {top}", file=sys.stderr)
@@ -361,7 +367,7 @@ def width_batches(items: list[tuple[np.ndarray, list[int], str]], max_pixels: in
 
 def augment_real_ink(
     ink: np.ndarray,
-    n_targets: int,
+    min_ctc_steps: int,
     rng: random.Random,
     max_width: int = MAX_WIDTH,
 ) -> np.ndarray:
@@ -379,7 +385,7 @@ def augment_real_ink(
     # 1. Mild horizontal aspect-ratio stretch (0.88-1.12x), keeping CTC length safe
     if rng.random() < 0.50 and w > 16:
         new_w = max(8, min(max_width, round(w * rng.uniform(0.88, 1.12))))
-        if (new_w + 3) // 4 >= n_targets + 1:
+        if (new_w + 3) // 4 >= min_ctc_steps:
             out = cv2.resize(out, (new_w, h), interpolation=cv2.INTER_LINEAR)
             w = new_w
 
@@ -435,7 +441,7 @@ def collate_samples(
     max_width: int = MAX_WIDTH,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     imgs = [
-        augment_real_ink(img, len(ids), augment_rng, max_width=max_width)
+        augment_real_ink(img, ctc_min_steps(ids), augment_rng, max_width=max_width)
         if augment_rng is not None
         else (img.astype(np.float32) * (1.0 / 255.0) if img.dtype == np.uint8 else img)
         for img, ids, _ in samples
@@ -471,33 +477,48 @@ class SynthBatchStream(IterableDataset):
         self.max_width = max_width
         self.max_pixels = max_pixels
         self.seed = seed
+        self._iter_count = 0
+        if not corpus or not any(encode_label(line, self.index) is not None for line in corpus):
+            raise ValueError("synthetic corpus contains no lines encodable in the target alphabet")
 
     def __iter__(self):
         from data.synth_lines import ArabicLineRenderer, augment_arabic_text
 
         info = get_worker_info()
         wid = info.id if info is not None else 0
-        rng = random.Random(self.seed + 10007 * wid + int(time.time_ns() % 100000))
+        iter_idx = self._iter_count
+        self._iter_count += 1
+        rng = random.Random(self.seed + 10007 * wid + 1_000_003 * iter_idx)
         renderer = ArabicLineRenderer(fonts_dir=self.fonts_dir, alphabet=self.alphabet)
 
         # Render a pool of lines and bucket by width to minimize padding waste!
         pool: list[tuple[np.ndarray, list[int], str]] = []
         pool_target = 64
+        max_consecutive_failures = max(256, pool_target * 16)
         while True:
+            consecutive_failures = 0
             while len(pool) < pool_target:
+                if consecutive_failures >= max_consecutive_failures:
+                    raise RuntimeError(
+                        f"SynthBatchStream failed to produce a valid sample after {consecutive_failures} attempts"
+                    )
                 raw = rng.choice(self.corpus)
                 text = augment_arabic_text(raw, rng)
                 enc = encode_label(text, self.index)
                 if enc is None:
+                    consecutive_failures += 1
                     continue
                 target_ids, norm = enc
                 gray = renderer.render_line(norm, rng=rng, degrade=True)
                 if gray is None:
+                    consecutive_failures += 1
                     continue
                 gray = normalize_contrast(gray, gentle=True)
                 arr = scale_to_height(gray, line_height=self.line_height, max_width=self.max_width)
-                if (arr.shape[1] + 3) // 4 < len(target_ids) + 1:
+                if (arr.shape[1] + 3) // 4 < ctc_min_steps(target_ids):
+                    consecutive_failures += 1
                     continue
+                consecutive_failures = 0
                 pool.append((arr, target_ids, norm))
             pool.sort(key=lambda s: s[0].shape[1])
             emitted: list[list[tuple[np.ndarray, list[int], str]]] = []
@@ -645,6 +666,25 @@ def save_checkpoint(
     onnx.save(proto, str(path))
 
 
+def split_real_lines(
+    all_real: list[tuple[np.ndarray, list[int], str]],
+    val_split: float,
+    *,
+    has_external_val: bool = False,
+) -> tuple[list[tuple[np.ndarray, list[int], str]], list[tuple[np.ndarray, list[int], str]]]:
+    """Split ``all_real`` into ``(train_real, val_lines)``, honoring ``val_split == 0`` cleanly."""
+    if not 0.0 <= val_split < 1.0:
+        raise ValueError(f"--val-split must be in [0.0, 1.0), got {val_split}")
+    if has_external_val or val_split == 0.0 or not all_real:
+        return list(all_real), []
+    if len(all_real) < 2:
+        raise ValueError(
+            "cannot carve out a validation split from fewer than 2 real lines; pass --val-split 0 or --val-data"
+        )
+    n_val = min(len(all_real) - 1, max(1, int(len(all_real) * val_split)))
+    return all_real[n_val:], all_real[:n_val]
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Train or warm-start the Waraqa Arabic line reader.")
     parser.add_argument("--base", default="v9", help="'v9' (Ketab OCR warm-start), 'scratch', or .safetensors path")
@@ -719,11 +759,7 @@ def main(argv: list[str] | None = None) -> int:
             print(f"  loaded {len(loaded):6d} real lines from {folder}", flush=True)
             all_real.extend(loaded)
         random.shuffle(all_real)
-        if args.val_data:
-            train_real = all_real
-        else:
-            n_val = max(1, int(len(all_real) * args.val_split))
-            val_lines, train_real = all_real[:n_val], all_real[n_val:]
+        train_real, val_lines = split_real_lines(all_real, args.val_split, has_external_val=bool(args.val_data))
     if args.val_data:
         val_lines = load_tsv_lines(args.val_data, alphabet, args.line_height, args.max_width)
         if not val_lines:
@@ -748,6 +784,9 @@ def main(argv: list[str] | None = None) -> int:
             pin_memory=(device == "cuda"),
         )
         synth_iter = iter(loader)
+
+    if not train_real and synth_iter is None:
+        raise ValueError("no usable training samples found in --data or --synth-corpus")
 
     print(
         f"train_real={len(train_real)}, synth_corpus={len(synth_corpus)}, "

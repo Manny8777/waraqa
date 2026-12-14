@@ -29,6 +29,8 @@ LINE_FINDER = "book/lines.onnx"
 FINDER_INK = 0.6  # the finder's lines are used only when they hold this much of the ink
 MAX_WIDTH = 2048  # allows 512 CTC steps for long, heavily vocalized classical Arabic lines
 BATCH_PIXELS = 64 * 1024
+MAX_BATCH_SIZE = 32
+RECOGNIZE_WINDOW = 64
 PAD_RIGHT = 16  # blank columns after each line, matching training
 FLATTEN = os.environ.get("WARAQA_FLATTEN", "1") == "1"
 UNEVEN = float(os.environ.get("WARAQA_UNEVEN", 40))  # paper brightness range that counts as uneven lighting
@@ -112,31 +114,59 @@ class Waraqa:
 
     def recognize(self, images: Iterable[ImageLike], crop: bool = True, split: bool = True) -> list[Recognition]:
         """Like ``read_many``, with the left-to-right visual string and a confidence for each image."""
-        groups: list[range] = []
+        results: list[Recognition] = []
+        pending_owners: list[int] = []
         inputs: list[np.ndarray] = []
+        per_image_crops: dict[int, list[Recognition]] = {}
+        open_images: list[int] = []
+        buffered_cols = 0
+
+        def _flush_window() -> None:
+            nonlocal buffered_cols
+            if not inputs:
+                return
+            lines = self._recognize_lines(inputs)
+            for owner_idx, rec in zip(pending_owners, lines):
+                per_image_crops[owner_idx].append(rec)
+            pending_owners.clear()
+            inputs.clear()
+            buffered_cols = 0
+
+        def _finalize_image(owner_idx: int) -> None:
+            raw_parts = per_image_crops.pop(owner_idx)
+            parts = [r for r in raw_parts if r.text]
+            if len(raw_parts) == 1 or not parts:
+                results[owner_idx] = raw_parts[0] if len(raw_parts) == 1 else Recognition("", "", 0.0)
+            else:
+                results[owner_idx] = Recognition(
+                    "\n".join(r.text for r in parts),
+                    "\n".join(r.visual for r in parts),
+                    float(np.mean([r.confidence for r in parts])),
+                )
+
         for image in images:
+            owner_idx = len(results)
+            results.append(Recognition("", "", 0.0))
+            per_image_crops[owner_idx] = []
+            open_images.append(owner_idx)
             gray = to_gray(image)
             crops = (
                 line_crops(gray, split, self.finder.detect if self.finder and split else None)
                 if crop
                 else [normalize_contrast(gray, gentle=True)]
             )
-            groups.append(range(len(inputs), len(inputs) + len(crops)))
-            inputs += [scale_to_height(c, self.line_height, self.max_width) for c in crops]
-        lines = self._recognize_lines(inputs)
-        results = []
-        for g in groups:
-            parts = [lines[i] for i in g if lines[i].text]
-            if len(g) == 1 or not parts:
-                results.append(lines[g[0]] if len(g) == 1 else Recognition("", "", 0.0))
-            else:
-                results.append(
-                    Recognition(
-                        "\n".join(r.text for r in parts),
-                        "\n".join(r.visual for r in parts),
-                        float(np.mean([r.confidence for r in parts])),
-                    )
-                )
+            for c in crops:
+                arr = scale_to_height(c, self.line_height, self.max_width)
+                pending_owners.append(owner_idx)
+                inputs.append(arr)
+                buffered_cols += arr.shape[1] + PAD_RIGHT
+                if len(inputs) >= RECOGNIZE_WINDOW or buffered_cols >= 4 * BATCH_PIXELS:
+                    _flush_window()
+                    while len(open_images) > 1:
+                        _finalize_image(open_images.pop(0))
+        _flush_window()
+        while open_images:
+            _finalize_image(open_images.pop(0))
         return results
 
     def _recognize_lines(self, inputs: list[np.ndarray]) -> list[Recognition]:
@@ -190,18 +220,56 @@ def scale_to_height(gray: np.ndarray, line_height: int = LINE_HEIGHT, max_width:
     return 1.0 - resized.astype(np.float32) / 255.0
 
 
+def flatten_alpha(image: Image.Image) -> Image.Image:
+    """Composite transparent images (RGBA, LA, PA, RGBa, or transparent palette/key) onto white."""
+    has_alpha = image.mode in ("RGBA", "LA", "PA", "RGBa") or (
+        image.mode in ("P", "RGB", "L") and "transparency" in image.info
+    )
+    if not has_alpha:
+        return image
+    rgba = image.convert("RGBA")
+    bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
+    composited = Image.alpha_composite(bg, rgba)
+    return composited.convert("L") if image.mode == "LA" else composited.convert("RGB")
+
+
+def to_luma_image(image: Image.Image) -> Image.Image:
+    """Convert any PIL image (including 16-bit grayscale and transparent images) cleanly to 8-bit ``L``."""
+    image = flatten_alpha(image)
+    if image.mode.startswith("I;16"):
+        arr = np.asarray(image, dtype=np.float32)
+        return Image.fromarray(np.clip(np.rint(arr / 257.0), 0, 255).astype(np.uint8), mode="L")
+    if image.mode == "I":
+        arr = np.asarray(image, dtype=np.float32)
+        hi = float(arr.max()) if arr.size else 0.0
+        lo = float(arr.min()) if arr.size else 0.0
+        if hi > 255.0:
+            arr = arr / 257.0 if lo >= 0.0 and hi <= 65535.0 else (arr - lo) * (255.0 / max(1.0, hi - lo))
+        return Image.fromarray(np.clip(np.rint(arr), 0, 255).astype(np.uint8), mode="L")
+    if image.mode == "F":
+        arr = np.asarray(image, dtype=np.float32)
+        if arr.size:
+            lo, hi = float(arr.min()), float(arr.max())
+            if lo >= 0.0 and hi <= 1.0:
+                arr = arr * 255.0
+            elif hi > 255.0 or lo < 0.0:
+                arr = (arr - lo) * (255.0 / max(1e-6, hi - lo))
+        return Image.fromarray(np.clip(np.rint(arr), 0, 255).astype(np.uint8), mode="L")
+    return image.convert("L")
+
+
 def to_gray(image: ImageLike) -> np.ndarray:
     if isinstance(image, (str, os.PathLike)):
         image = Image.open(image)
     if isinstance(image, np.ndarray):
-        if image.ndim == 2:
-            return image.astype(np.uint8)
-        image = Image.fromarray(image[..., :4].astype(np.uint8))
-    if image.mode in ("RGBA", "LA") or (image.mode == "P" and "transparency" in image.info):
-        rgba = image.convert("RGBA")
-        bg = Image.new("RGBA", rgba.size, (255, 255, 255, 255))
-        return np.asarray(Image.alpha_composite(bg, rgba).convert("L"))
-    return np.asarray(image.convert("L"))
+        if np.issubdtype(image.dtype, np.unsignedinteger) and image.dtype.itemsize == 2:
+            scaled = np.clip(np.rint(image.astype(np.float32) / 257.0), 0, 255).astype(np.uint8)
+        else:
+            scaled = image.astype(np.uint8)
+        if scaled.ndim == 2:
+            return scaled
+        image = Image.fromarray(scaled[..., :4])
+    return np.asarray(to_luma_image(image))
 
 
 def _paper(gray: np.ndarray) -> np.ndarray:
@@ -239,6 +307,28 @@ def normalize_contrast(gray: np.ndarray, gentle: bool = False) -> np.ndarray:
     if not gentle or hi - lo < FAINT:
         gray = _stretch(gray)
     return gray
+
+
+def _preserve_thin_strokes(raw_ink: np.ndarray, seeds: np.ndarray) -> np.ndarray:
+    """Keep components of ``raw_ink`` connected to ``seeds`` plus thin isolated strokes (not 1–3px speckles)."""
+    n, labels, stats, _ = cv2.connectedComponentsWithStats(raw_ink.astype(np.uint8), connectivity=8)
+    if n <= 1:
+        return seeds
+    keep = np.zeros(n, bool)
+    keep[np.unique(labels[seeds & raw_ink])] = True
+    for comp_id in range(1, n):
+        if keep[comp_id]:
+            continue
+        w = int(stats[comp_id, cv2.CC_STAT_WIDTH])
+        h = int(stats[comp_id, cv2.CC_STAT_HEIGHT])
+        area = int(stats[comp_id, cv2.CC_STAT_AREA])
+        if area >= 4 and (w >= 4 or h >= 4):
+            keep[comp_id] = True
+    keep[0] = False
+    out = keep[labels] | seeds
+    if out.mean() > 0.3 and out.sum() > 3 * max(1, int(seeds.sum())):
+        return _joined(raw_ink, seeds) if seeds.any() else out
+    return out
 
 
 def _joined(mask: np.ndarray, seeds: np.ndarray) -> np.ndarray:
@@ -329,12 +419,14 @@ def line_crops(
     if min(g.shape) < 4 or int(g.max()) - int(g.min()) < 25:
         return [read]
     blurred = g if min(g.shape) < 36 else cv2.medianBlur(g, 3)
+    if int(blurred.max()) - int(blurred.min()) < 25:
+        blurred = g
     otsu, _ = cv2.threshold(blurred, 0, 255, cv2.THRESH_BINARY | cv2.THRESH_OTSU)
     lo, hi = float(blurred.min()), float(np.percentile(blurred, 99))
     strict, loose = min(otsu, lo + INK_LEVEL * (hi - lo)), min(otsu, lo + 0.8 * (hi - lo))
     ink = blurred <= strict
     if THIN:
-        ink = _joined(g <= strict, ink)
+        ink = _preserve_thin_strokes(g <= strict, ink)
     soft = _joined(g <= loose, ink) if THIN else blurred <= loose
     bands = text_bands(ink)
     if finder is not None and split:
@@ -404,7 +496,11 @@ def _batches(inputs: list[np.ndarray]) -> Iterable[list[int]]:
     start = 0
     while start < len(order):
         end = start + 1
-        while end < len(order) and (end - start + 1) * inputs[order[end]].shape[1] <= BATCH_PIXELS:
+        while end < len(order):
+            count = end - start + 1
+            padded_w = _round_up(inputs[order[end]].shape[1] + PAD_RIGHT, 4)
+            if count > MAX_BATCH_SIZE or count * padded_w > BATCH_PIXELS:
+                break
             end += 1
         yield order[start:end]
         start = end
