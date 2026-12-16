@@ -169,8 +169,7 @@ def _clear_join(gray: np.ndarray, grid: PrintedGrid, cell: Opening, lines: Seque
 def _has_separator(gray: np.ndarray, cell: Opening, line: Box) -> bool:
     x, y, right, bottom = cell.box
     # Ignore a one-pixel fringe of antialiased rule ink on all four sides.
-    x, y = x + 1, y + 1
-    pixels = gray[y : bottom - 1, x : right - 1]
+    pixels = gray[y + 1 : bottom - 1, x + 1 : right - 1]
     dark = pixels < np.percentile(pixels, 90) - PAPER_TOLERANCE
     height, width = dark.shape
 
@@ -178,12 +177,14 @@ def _has_separator(gray: np.ndarray, cell: Opening, line: Box) -> bool:
     # junction, scaled by row height so wide labels keep their padding.
     edge = min(width // 5, 1 + math.ceil(height / 8))
     spans = dark[:, :edge].any(axis=1) & dark[:, -edge:].any(axis=1)
-    coverage = dark.mean(axis=1)
+    # Measure the stroke against the full opening, without counting fringe ink.
+    coverage = dark.sum(axis=1) / (right - x)
     if np.any(spans & (coverage >= DOTTED_COVERAGE)) or np.any(coverage > SOLID_COVERAGE):
         return True
 
     # Count partially obscured strokes against the exposed paper, with
     # a minimum sample so that a single speck in a sliver cannot qualify.
+    x, y = x + 1, y + 1
     left = max(0, math.floor(line[0]) - x)
     end = min(width, math.ceil(line[2]) - x)
     band = slice(max(0, math.floor(line[1]) - y), math.ceil(line[3]) - y)
