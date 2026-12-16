@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from xml.etree import ElementTree
 from zipfile import ZipFile
 
+import cv2
 import numpy as np
 import pytest
 from PIL import Image
@@ -14,7 +15,7 @@ from waraqa.book.analyze import _assets
 from waraqa.book.layout_detector import Region
 from waraqa.book.page import Page
 from waraqa.book.render import BookRenderer
-from waraqa.book.table_structure import reconcile_cells
+from waraqa.book.table_structure import printed_grid, reconcile_cells
 from waraqa.book.tables import Cell
 
 
@@ -114,8 +115,45 @@ def test_only_collapse_one_extra_model_row_with_clear_aligned_text():
     assert [(c.row, c.col) for c in fixed] == [(i, j) for i in range(3) for j in range(4)]
     for conflicting in [lines[:-1], lines + [(30, 65, 60, 82)], [(30, 66, 60, 82), *lines[1:]]]:
         assert reconcile_cells(cells, image, BOX, conflicting) == cells
-    image[57:59, 20:420] = 240
+    # A one-pixel overlap does not establish a shared text band.
+    assert reconcile_cells(cells, image, BOX, [(30, 59, 60, 87), *lines[1:]]) == cells
+
+
+@pytest.mark.parametrize("kind", ["faint", "partial", "dashed", "broken"])
+def test_even_a_partial_divider_protects_an_empty_row(kind):
+    cells = predictions(XS, [20, 55, 95, 160, 240])
+    image = drawing(XS, YS)
+    lines = [(x + 10, y, x + 50, y + 24) for y in (62, 110, 183) for x in XS[:-1]]
+    assert len(reconcile_cells(cells, image, BOX, lines)) == 12
+    if kind == "faint":
+        image[57:59, 20:420] = np.minimum(image[57:59, 20:420], 240)
+    elif kind == "partial":
+        image[55, 22:245] = np.minimum(image[55, 22:245], 240)
+    elif kind == "dashed":
+        for x in range(20, 420, 12):
+            image[55, x : x + 6] = 0
+    else:
+        for a, b in zip(XS[:2], XS[1:3]):
+            image[54:57, a : a + 20] = image[54:57, b - 20 : b] = 0
+    assert printed_grid(image, BOX) is not None
     assert reconcile_cells(cells, image, BOX, lines) == cells
+
+
+def test_a_faint_separator_can_run_through_the_text_boxes():
+    cells = predictions(XS, [20, 55, 95, 160, 240])
+    image = drawing(XS, YS)
+    lines = [(x + 4, y + 12, end - 4, y + 42) for y in YS[:-1] for x, end in zip(XS, XS[1:])]
+    assert len(reconcile_cells(cells, image, BOX, lines)) == 12
+    image[55, 20:420] = np.minimum(image[55, 20:420], 240)
+    assert printed_grid(image, BOX) is not None
+    assert reconcile_cells(cells, image, BOX, lines) == cells
+
+
+def test_two_intervals_cannot_hide_a_double_height_row():
+    cells = predictions(XS, [20, 100, 180, 260])
+    image = drawing(XS, [20, 180, 260])
+    lines = [(x + 10, y, x + 50, y + 30) for y in (120, 200) for x in XS[:-1]]
+    assert reconcile_cells(cells, image, (20, 20, 420, 260), lines) == cells
 
 
 def test_unruled_rows_cannot_collapse_into_one():
@@ -139,3 +177,36 @@ def test_a_detached_vertical_mark_is_not_evidence_of_a_crossing_label():
     image[192:199, 315:341] = 0
     cells = predictions(XS, YS)
     assert reconcile_cells(cells, image, BOX, [(245, 180, 370, 212)]) == cells
+
+
+def test_a_slanted_antialiased_label_crosses_the_divider():
+    image = totals()
+    cv2.line(image, (277, 189), (324, 211), 0, 2, cv2.LINE_AA)
+    joined = reconcile_cells(predictions(XS, YS), image, BOX, [(265, 181, 336, 217)])
+    assert [(c.row, c.col, c.colspan) for c in joined if c.colspan > 1] == [(2, 2, 2)]
+
+
+@pytest.mark.parametrize("kind", ["crossed", "dashed", "faint", "dense"])
+def test_divider_fragments_survive_even_in_a_label_box(kind):
+    image = totals()
+    if kind == "dense":
+        image[192:200, 220:285] = image[192:200, 320:385] = image[192:200, 300] = 0
+    else:
+        image[196:199, 255:355] = 0
+        if kind == "crossed":
+            image[180:215, 300] = 0
+        elif kind == "dashed":
+            image[180:192, 299:302] = image[202:214, 299:302] = 0
+        else:
+            image[183:196, 300] = 240
+    cells = predictions(XS, YS)
+    assert reconcile_cells(cells, image, BOX, [(217, 178, 390, 218)]) == cells
+
+
+def test_layout_and_prediction_centers_must_agree_with_the_printed_grid():
+    image = totals()
+    cells = predictions(XS, YS)
+    assert reconcile_cells(cells, image, (6, 20, 420, 240), [LABEL]) == cells
+    for misplaced in [(138, 22, 194, 89), (28, 104, 110, 132)]:
+        raw = [Cell(misplaced, 0, 0), *cells[1:]]
+        assert reconcile_cells(raw, image, BOX, [LABEL]) == raw

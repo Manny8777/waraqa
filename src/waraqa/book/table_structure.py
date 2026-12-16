@@ -6,7 +6,7 @@ import math
 from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass
-from statistics import median
+from statistics import median_low
 
 import cv2
 import numpy as np
@@ -59,7 +59,7 @@ def _spaced(bands: list[tuple[int, int]]) -> bool:
 
 def printed_grid(gray: np.ndarray, box: Sequence[float]) -> PrintedGrid | None:
     """Require a full tiling with a reference row showing every column boundary."""
-    if gray.ndim != 2 or gray.dtype != np.uint8 or not all(map(math.isfinite, box)) or not area(box):
+    if gray.ndim != 2 or gray.dtype != np.uint8 or len(box) != 4 or not all(map(math.isfinite, box)) or not area(box):
         return None
     crop, x, y = table_crop(gray, box)
     if not crop.size or np.ptp(crop) < MIN_CONTRAST:
@@ -95,6 +95,35 @@ def printed_grid(gray: np.ndarray, box: Sequence[float]) -> PrintedGrid | None:
     return PrintedGrid(rows, columns, threshold)
 
 
+def _crossing_label(ink: np.ndarray, start: int, stop: int, trace: np.ndarray) -> bool:
+    # Allow the antialiased fringe of a glyph, but no separate faint stroke.
+    nearby = cv2.dilate(ink, np.ones((3, 3), np.uint8))
+    if np.any(trace & (nearby[:, start:stop] == 0)):
+        return False
+
+    # A curved stroke may cross the divider without filling a single scanline.
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(ink)
+    crossing = False
+    for label in np.unique(labels[:, start:stop]):
+        if label == 0:
+            continue
+        x, _, w, h, _ = stats[label]
+        if x < start and x + w > stop:
+            crossing = True
+        elif h > max(w, stop - start):
+            return False
+    if not crossing:
+        return False
+
+    # A divider stub touching the label is part of the same component.
+    strip = ink[:, start:stop].astype(bool)
+    isolated = strip[:, 1:-1].any(axis=1) & ~strip[:, 0] & ~strip[:, -1]
+    ends = np.flatnonzero(np.r_[True, ~isolated, True])
+    longest_run = np.diff(ends).max() - 1
+    divider_width = stop - start - 4  # two pixels of paper on each side
+    return bool(longest_run <= max(4, divider_width + 1))
+
+
 def _clear_join(gray: np.ndarray, grid: PrintedGrid, cell: Opening, lines: Sequence[Box]) -> bool:
     x0, y0, x1, y1 = cell.box
     left, right = grid.columns[cell.col][1], grid.columns[cell.col + 1][0]
@@ -107,9 +136,11 @@ def _clear_join(gray: np.ndarray, grid: PrintedGrid, cell: Opening, lines: Seque
         return False
     # A faint or interrupted divider can disappear at the Otsu threshold.
     # Compare its path with local paper, including both T junctions.
-    strip = gray[y0:y1, left - 2 : right + 2]
-    background = np.median(gray[y0:y1, x0:x1], axis=1)
-    trace = strip.min(axis=1).astype(float) < background - 6
+    interior = gray[y0:y1, x0:x1]
+    start, stop = left - x0 - 2, right - x0 + 2
+    strip = interior[:, start:stop]
+    paper = np.percentile(interior, 90, axis=1)
+    trace = (strip < paper[:, None] - 6) | (strip <= grid.threshold)
     if not trace.any():
         return True
     if len(content) != 1:
@@ -119,22 +150,30 @@ def _clear_join(gray: np.ndarray, grid: PrintedGrid, cell: Opening, lines: Seque
         return False
     # A centered label may cross the absent divider. Require clear paper
     # between that ink and each junction, and reject vertical remnants.
-    ys = np.flatnonzero(trace)
-    if ys[0] < 0.15 * len(trace) or ys[-1] >= 0.85 * len(trace) or ys[-1] - ys[0] > 0.5 * len(trace):
+    ys = np.flatnonzero(trace.any(axis=1))
+    margin = max(2 * (right - left), 0.1 * len(trace))
+    if ys[0] < margin or len(trace) - 1 - ys[-1] < margin or ys[-1] - ys[0] > 0.5 * len(trace):
         return False
     if not b[1] <= ys[0] + y0 <= ys[-1] + y0 <= b[3]:
         return False
-    ink = gray[y0:y1, x0:x1] <= grid.threshold
-    # A line box alone cannot explain a detached segment parallel to the divider.
-    across = ink[ys, left - x0 - 2 : right - x0 + 2]
-    if not across.all(axis=1).any() or not across.any(axis=1).all():
-        return False
-    return bool(ink[ys, : left - x0 - 2].any() and ink[ys, right - x0 + 2 :].any())
+    return _crossing_label((interior <= grid.threshold).astype(np.uint8), start, stop, trace)
+
+
+def _separator_outside_text(gray: np.ndarray, cell: Opening, line: Box) -> bool:
+    # A dashed or washed-out separator may only survive in one cell.
+    x, y, right, bottom = cell.box
+    pixels = gray[y:bottom, x:right]
+    dark = pixels < np.percentile(pixels, 90) - 6
+    left = max(0, math.floor(line[0]) - x)
+    top = max(0, math.floor(line[1]) - y)
+    dark[top : math.ceil(line[3]) - y, left : math.ceil(line[2]) - x] = False
+    return bool(np.any(dark[1:-1].mean(axis=1) > 0.25))
 
 
 def _one_band_per_row(gray: np.ndarray, grid: PrintedGrid, lines: Sequence[Box]) -> bool:
     heights = [row[0].box[3] - row[0].box[1] for row in grid.rows]
-    if max(heights) > 1.6 * median(heights) or len(lines) != len(grid.rows) * len(grid.columns):
+    # Averaging the middle pair would hide a doubled interval on a two-row grid.
+    if max(heights) > 1.6 * median_low(heights) or len(lines) != len(grid.rows) * len(grid.columns):
         return False
     by_y = sorted(lines, key=lambda b: center(b)[1])
     for i, row in enumerate(grid.rows):
@@ -146,10 +185,12 @@ def _one_band_per_row(gray: np.ndarray, grid: PrintedGrid, lines: Sequence[Box])
         occupied = sorted(by_y[i * n : (i + 1) * n], key=lambda b: center(b)[0])
         if not all(contains_center(c.box, b) for c, b in zip(row, occupied)):
             return False
-        if max(b[1] for b in occupied) >= min(b[3] for b in occupied):
+        overlap = min(b[3] for b in occupied) - max(b[1] for b in occupied)
+        if overlap < 0.25 * min(b[3] - b[1] for b in occupied):
             return False
-        # A second, washed-out horizontal rule still darkens the paper
-        # across the row even if its two sides became a single component.
+        if any(_separator_outside_text(gray, c, b) for c, b in zip(row, occupied)):
+            return False
+        # A continuous rule may run through the text boxes themselves.
         band = gray[top:bottom, left:right]
         paper = np.percentile(band, 90)
         if np.any((band[1:-1] < paper - 6).mean(axis=1) > 0.6):
