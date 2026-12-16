@@ -19,7 +19,8 @@ Interior = tuple[int, int, int, int]
 
 # Treat even faint traces on 8-bit paper as possible dividers.
 PAPER_TOLERANCE = 6
-# Interrupted rules can be sparse. Require stronger evidence inside text.
+# Sparse rules need ink near both ends or enough exposed ink outside text.
+DOTTED_COVERAGE = 0.2
 BROKEN_COVERAGE = 0.25
 SOLID_COVERAGE = 0.6
 
@@ -167,26 +168,28 @@ def _clear_join(gray: np.ndarray, grid: PrintedGrid, cell: Opening, lines: Seque
 
 def _has_separator(gray: np.ndarray, cell: Opening, line: Box) -> bool:
     x, y, right, bottom = cell.box
-    pixels = gray[y:bottom, x:right]
-    # The first and last interior scanlines can still be antialiased rule edges.
-    dark = (pixels < np.percentile(pixels, 90) - PAPER_TOLERANCE)[1:-1]
-    width = right - x
-    # A wide text box can hide even a full dotted rule. Look for ink
-    # reaching both ends on the same scanline, as well as solid strokes.
-    edge = width // 5
-    spans = dark[:, 1:edge].any(axis=1) & dark[:, -edge:-1].any(axis=1)
+    # Ignore a one-pixel fringe of antialiased rule ink on all four sides.
+    x, y = x + 1, y + 1
+    pixels = gray[y : bottom - 1, x : right - 1]
+    dark = pixels < np.percentile(pixels, 90) - PAPER_TOLERANCE
+    height, width = dark.shape
+
+    # A wide text box can hide a dotted rule. Allow a dash gap at each
+    # junction, scaled by row height so wide labels keep their padding.
+    edge = min(width // 5, 1 + math.ceil(height / 8))
+    spans = dark[:, :edge].any(axis=1) & dark[:, -edge:].any(axis=1)
     coverage = dark.mean(axis=1)
-    if np.any(spans & (coverage >= 0.2)) or np.any(coverage > SOLID_COVERAGE):
+    if np.any(spans & (coverage >= DOTTED_COVERAGE)) or np.any(coverage > SOLID_COVERAGE):
         return True
 
     # Count partially obscured strokes against the exposed paper, with
     # a minimum sample so that a single speck in a sliver cannot qualify.
     left = max(0, math.floor(line[0]) - x)
     end = min(width, math.ceil(line[2]) - x)
-    band = slice(max(0, math.floor(line[1]) - y - 1), math.ceil(line[3]) - y - 1)
+    band = slice(max(0, math.floor(line[1]) - y), math.ceil(line[3]) - y)
     dark[band, left:end] = False
     exposed = np.full(len(dark), width)
-    exposed[band] = max(edge, width - (end - left))
+    exposed[band] = max(width // 5, width - (end - left))
     return bool(np.any(dark.sum(axis=1) >= BROKEN_COVERAGE * exposed))
 
 

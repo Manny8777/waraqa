@@ -233,3 +233,25 @@ def test_short_partial_rule_is_measured_against_the_exposed_paper():
     assert len(reconcile_cells(cells, image, BOX, lines)) == 12
     image[55, 22:39] = 0
     assert reconcile_cells(cells, image, BOX, lines) == cells
+
+
+def test_wide_text_reaching_both_outer_fifths_is_not_a_dotted_rule():
+    xs = [20, 320, 420]
+    image = drawing(xs, YS)
+    cells = predictions(xs, [20, 55, 95, 160, 240])
+    lines = [(x + 10, y + 20, end - 10, y + 54) for y in YS[:-1] for x, end in zip(xs, xs[1:])]
+    # Wide, padded text with a dark baseline and several rising strokes.
+    for x in (39, 69, 112, 154, 205, 249, 287):
+        image[44:65, x : x + 3] = 0
+        image[62:65, x : x + 15] = 0
+    assert len(reconcile_cells(cells, image, BOX, lines)) == 6
+
+
+def test_vertical_rule_fringes_in_a_narrow_column_are_not_a_separator():
+    xs = [20, 60, 420]
+    image = drawing(xs, YS)
+    cells = predictions(xs, [20, 55, 95, 160, 240])
+    lines = [(x + 4, y + 20, x + 36, y + 54) for y in YS[:-1] for x in xs[:-1]]
+    image[22:94, [22, 58]] = 210
+    assert printed_grid(image, BOX).columns[0] == (22, 59)
+    assert len(reconcile_cells(cells, image, BOX, lines)) == 6
