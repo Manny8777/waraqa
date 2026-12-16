@@ -191,8 +191,8 @@ class _Grid:
             gray,
             table_box,
             lines,
-            [(c.row, c.row_end, center(c.box)[1]) for c in cells],
-            [(c.col, c.col_end, center(c.box)[0]) for c in cells],
+            [(c.row, c.row_end, center(c.box)) for c in cells],
+            [(c.col, c.col_end, center(c.box)) for c in cells],
         )
 
     def _complete(self, bottom: int) -> bool:
@@ -214,9 +214,9 @@ class _Grid:
 
     def assign(self, line: Sequence[float]) -> int:
         x0, y0, x1, y1 = line
-        cx, cy = center(line)
-        row = self.horizontal.slot(cy) if self.horizontal else None
-        col = self.vertical.slot(cx) if self.vertical else None
+        point = center(line)
+        row = self.horizontal.slot(point) if self.horizontal else None
+        col = self.vertical.slot(point) if self.vertical else None
         # A vertical rule constrains the column only. Even a reliable column
         # can have much shorter predictions than the rest of the row.
         if row is None:

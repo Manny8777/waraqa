@@ -1,5 +1,6 @@
 """Placement when the page contains printed table rules."""
 
+import cv2
 import numpy as np
 import pytest
 from PIL import Image
@@ -80,7 +81,7 @@ def test_vertical_rules_alone_preserve_row_evidence_from_neighboring_cells():
         Cell((80, 106, 220, 218), 1, 1),
     ]
     page = ruled_page([20, 120, 220], [20, 120, 220])
-    page[119:122, 115] = 255
+    page[119:122, 108:118] = 255
     assert place(page, cells=cells, line=(60, 70, 90, 115)) == [["", "x"], ["", ""]]
 
 
@@ -202,3 +203,84 @@ def test_invalid_line_cannot_prevent_assignment_of_other_text(bad):
     table = grid_table(CELLS, [LINE, (90, 90, bad, 110)], ["good", "bad"], gray=page, table_box=LAYOUT)
     assert table is not None and "good" in table.rows[0][1].split()
     assert sorted(word for row in table.rows for cell in row for word in cell.split()) == ["bad", "good"]
+
+
+@pytest.mark.parametrize(("gap", "trusted"), [(1, True), (2, True), (3, False)])
+def test_sparse_damage_is_measured_against_original_ink(gap, trusted):
+    page = ruled_page([20, 220], [20, 120, 220])
+    page[119:122, 115 : 115 + gap] = 255
+    assert place(page) == ([["x", ""], ["", ""]] if trusted else [["", ""], ["x", ""]])
+
+
+def test_short_dashes_and_specks_cannot_bridge_a_divider():
+    for cuts in (range(32, 220, 14), [115, 119]):
+        page = ruled_page([20, 220], [20, 120, 220])
+        page[119:122, list(cuts)] = 255
+        assert place(page) == [["", ""], ["x", ""]]
+
+
+def tilted_grid(angle, *, paper=255, pen=0, damaged=False, merged=False, missing=False, outliers=()):
+    image = np.full((400, 1360), paper, np.uint8)
+    for i, x in enumerate(range(80, 1281, 300)):
+        top = 160 if merged and 0 < i < 4 else 80
+        cv2.line(image, (x, top), (x, 320), pen, 2)
+    for y in range(80, 321, 80):
+        if not missing or y != 320:
+            cv2.line(image, (80, y), (1280, y), pen, 2)
+    if damaged:
+        image[76:85, 655:657] = paper
+        image[157:164, 665:668] = paper
+    matrix = cv2.getRotationMatrix2D((680, 200), angle, 1)
+
+    def envelope(x0, y0, x1, y1):
+        pts = np.array([[x, y, 1] for x in (x0, x1) for y in (y0, y1)]) @ matrix.T
+        return (*pts.min(axis=0), *pts.max(axis=0))
+
+    page = cv2.warpAffine(image, matrix, image.shape[::-1], borderValue=paper)
+    layout = envelope(80, 80, 1280, 320)
+    cells = []
+    for r in range(3):
+        for c in range(4):
+            if merged and r == 0 and c > 0:
+                continue
+            span = 4 if merged and r == 0 else 1
+            x = 80 + c * 300
+            y = 80 + r * 80
+            if r == 0 and c in outliers:
+                y += 60
+            cells.append(Cell(envelope(x, y, x + 300 * span, y + 45), r, c, colspan=span))
+    return page, layout, cells, envelope
+
+
+@pytest.mark.parametrize(
+    ("angle", "paper", "pen", "damaged"),
+    [(-3, 255, 0, False), (3, 180, 164, False), (0.6, 255, 0, False), (-2, 255, 0, True)],
+)
+def test_tilted_years_keep_their_rows_and_rtl_order(angle, paper, pen, damaged):
+    page, box, cells, move = tilted_grid(angle, paper=paper, pen=pen, damaged=damaged)
+    lines = [move(x, y - 8, x + 80, y + 8) for y in (150, 225, 287) for x in (115, 415, 715, 1170)]
+    tokens = list("abcdefghijkl")
+    table = grid_table(cells, lines, tokens, gray=page, table_box=box)
+    assert table.rows == [list("dcba"), list("hgfe"), list("lkji")]
+
+
+@pytest.mark.parametrize("angle", [-3, 3])
+def test_wide_merged_title_near_border_is_not_a_crossing(angle):
+    page, box, cells, move = tilted_grid(angle, merged=True)
+    line = move(250, 134, 1100, 158)
+    table = grid_table(cells, [line], ["title"], gray=page, table_box=box)
+    assert table.rows[0] == ["title"] and table.spans[0] == [(1, 4)]
+
+
+@pytest.mark.parametrize("options", [dict(angle=-3, missing=True), dict(angle=-7)])
+def test_uncertain_tilt_stays_with_geometry(options):
+    page, box, cells, move = tilted_grid(**options)
+    line = move(1160, 137, 1230, 153)
+    assert place(page, cells=cells, line=line, layout=box) == place(None, cells=cells, line=line, layout=box)
+
+
+def test_one_nearby_outlier_is_outvoted_but_a_tie_rejects_the_row():
+    for outliers, expected in [((0,), 0), ((0, 1), 1)]:
+        page, box, cells, move = tilted_grid(-3, outliers=outliers)
+        rows = place(page, cells=cells, line=move(1160, 137, 1230, 153), layout=box)
+        assert rows[expected][0] == "x"
