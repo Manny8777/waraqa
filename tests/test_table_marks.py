@@ -219,9 +219,10 @@ def test_a_wide_descending_curve_is_not_a_reliable_word_baseline():
         assert detect(model, image, boxes=list(PEERS)).boxes == PEERS
 
 
-def test_a_peer_joined_to_the_border_does_not_supply_a_baseline():
+@pytest.mark.parametrize("contact", [(50, 76, 54, 99), (21, 60, 50, 63)])
+def test_a_peer_joined_to_the_border_does_not_supply_a_baseline(contact):
     image = drawing((226, 60, 24, 2))
-    image.paste(10, (50, 76, 54, 99))
+    image.paste(10, contact)
     assert detect(models(Reader()), image, boxes=list(PEERS)).boxes == PEERS
 
 
@@ -238,3 +239,21 @@ def test_two_lower_peers_cannot_overrule_an_aligned_numeric_peer():
     g[66:68, 385:409] = 12
     table = Region("table", (20, 20, 620, 180), 0.99)
     assert detect(models(Reader(), [table]), Image.fromarray(g), boxes=boxes).boxes == boxes
+
+
+def test_a_numeric_peer_with_a_dropped_separator_cannot_supply_a_baseline():
+    image = drawing((226, 72, 24, 2))
+    image.paste(12, (380, 80, 452, 82))  # a low final curve in the other peer
+    image.paste(12, (60, 90, 64, 93))  # a separator missing from the reading
+    model = models(Reader(originals=["٩", "على"]))
+    assert detect(model, image, boxes=list(PEERS)).boxes == PEERS
+
+
+@pytest.mark.parametrize("y,expected", [(62, ["-"]), (72, [])])
+def test_one_low_digit_cannot_pull_down_the_numeric_baseline(y, expected):
+    image = drawing((226, y, 24, 2))
+    image.paste(12, (380, 80, 452, 82))
+    image.paste(12, (66, 47, 70, 76))
+    image.paste(12, (82, 47, 86, 91))
+    model = models(Reader(originals=["٩٩٩", "على"]))
+    assert detect(model, image, boxes=list(PEERS)).texts[2:] == expected
