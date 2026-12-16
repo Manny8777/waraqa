@@ -15,22 +15,32 @@ from .table_rules import MIN_CONTRAST
 from .table_structure import Opening, printed_grid
 
 
-def _peer_band(gray: np.ndarray, cell: Opening, threshold: float, text: str) -> tuple[float, float] | None:
+def _peer_band(gray: np.ndarray, cell: Opening, threshold: float, text: str) -> tuple[float, float, bool] | None:
     x, y, right, bottom = cell.box
     ink = (gray[y:bottom, x:right] <= threshold).astype(np.uint8)
     _, labels, stats, _ = cv2.connectedComponentsWithStats(ink)
     keep = stats[:, cv2.CC_STAT_AREA] > 3
+    # A step in the border can dominate a word's horizontal projection.
+    keep[labels[[0, -1], :]] = False
+    keep[labels[:, [0, -1]]] = False
     keep[0] = False
     profile = keep[labels].sum(axis=1)
     rows = np.flatnonzero(profile)
     if not len(rows):
         return None
-    # Digits sit on the baseline. Arabic words join along it and may
-    # have long descenders below it. Ignore dust and tiny border remnants.
+    # A low separator can look like an extra numeral. A numeric reference
+    # needs one component per digit, each contributing one baseline vote.
+    text = text.strip()
+    digits = text.isdecimal()
+    if digits:
+        if keep.sum() != len(text):
+            return None
+        base = y + median(int(t + h - 1) for _, t, _, h, _ in stats[keep])
+    else:
+        base = y + int(profile.argmax())
     top = y + int(rows[0])
-    base = y + int(rows[-1] if text.strip().isdecimal() else profile.argmax())
     inset = 0.2 * (base - top)
-    return top + inset, base - inset
+    return top + inset, base - inset, digits
 
 
 def _candidate(
@@ -91,15 +101,20 @@ def dash_candidates(
                 b, first, last = candidate
                 if not contains_center(table, b) or sum(contains_center(t, b) for t in tables) != 1:
                     continue
+                # Asset assignment uses the raw box, page roles use the rounded one.
                 if not contains_center(table, tuple(map(round, b))) or any(
                     intersection_area(b, other) for other in boxes
                 ):
                     continue
                 if bands is None:
-                    bands = [_peer_band(gray, peer, grid.threshold, text) for peer, _, text in peers]
-                # Compare actual ink scanlines. A clipped crop can lift a low
-                # mark, and the center alone can hide a thick baseline stroke.
-                if sum(band is not None and band[0] < first and last < band[1] for band in bands) < 2:
+                    bands = [band for peer, _, text in peers if (band := _peer_band(gray, peer, grid.threshold, text))]
+                    # Descending curves can outweigh the joining strokes in
+                    # short Arabic words. Require an independent numeric reference.
+                    if len(bands) < 2 or not any(digits for _, _, digits in bands):
+                        break
+                # A clipped crop can lift a low mark. The entire stroke must
+                # fit the band of every usable peer on its row.
+                if not all(lo < first and last < hi for lo, hi, _ in bands):
                     continue
                 x, y, right, end = cell.box
                 local = b[0] - x, b[1] - y, b[2] - x, b[3] - y

@@ -23,7 +23,7 @@ def drawing(mark):
         g[19:182, x - 1 : x + 2] = 5
     for y in (20, 100, 180):
         g[y - 1 : y + 2, 19:502] = 5
-    for x in [50, 74, 108, 390, 425]:
+    for x in (50, 390):
         g[47:76, x : x + 4] = 12
     g[220:236, 80:311] = 5
     if mark:
@@ -160,7 +160,7 @@ def test_clipping_the_crop_cannot_lift_a_low_mark_into_the_peer_band():
         g[19:106, x - 1 : x + 2] = 5
     for y in (20, 62, 104):
         g[y - 1 : y + 2, 19:502] = 5
-    for x in (50, 74, 370, 394):
+    for x in (50, 394):
         g[28:56, x : x + 4] = 12
     g[50:52, 220:253] = 10
     table = Region("table", (20, 20, 500, 104), 0.98)
@@ -172,10 +172,9 @@ def test_clipping_the_crop_cannot_lift_a_low_mark_into_the_peer_band():
 @pytest.mark.parametrize("y,expected", [(54, ["-"]), (62, []), (66, [])])
 def test_descenders_do_not_lower_the_baseline_for_word_peers(y, expected):
     image = drawing((226, y, 24, 2))
-    for x in (50, 390):
-        image.paste(5, (x, 62, x + 44, 64))
+    image.paste(5, (50, 62, 94, 64))
 
-    model = models(Reader(originals=["جميع", "جميع"]))
+    model = models(Reader(originals=["جميع", "٩"]))
     assert detect(model, image, boxes=list(PEERS)).texts[2:] == expected
 
 
@@ -208,3 +207,34 @@ def test_hollow_marks_and_unreadable_neighbors_do_not_supply_evidence():
 def test_the_entire_stroke_must_clear_the_peer_baseline():
     assert read((226, 61, 24, 4)).texts[-1] == "-"
     assert read((226, 67, 24, 4)).boxes == PEERS
+
+
+def test_a_wide_descending_curve_is_not_a_reliable_word_baseline():
+    image = drawing((226, 72, 24, 2))
+    for x in (50, 390):
+        image.paste(12, (x, 70, x + 52, 72))
+        image.paste(12, (x - 10, 80, x + 62, 82))
+    for peers in [["على", "في"], ["كلي", "١٬٢٠٠"], ["٩", "٩"]]:
+        model = models(Reader(originals=peers))
+        assert detect(model, image, boxes=list(PEERS)).boxes == PEERS
+
+
+def test_a_peer_joined_to_the_border_does_not_supply_a_baseline():
+    image = drawing((226, 60, 24, 2))
+    image.paste(10, (50, 76, 54, 99))
+    assert detect(models(Reader()), image, boxes=list(PEERS)).boxes == PEERS
+
+
+def test_two_lower_peers_cannot_overrule_an_aligned_numeric_peer():
+    g = np.full((200, 660), 221, np.uint8)
+    for x in (20, 170, 320, 470, 620):
+        g[19:182, x - 1 : x + 2] = 5
+    for y in (20, 100, 180):
+        g[y - 1 : y + 2, 19:622] = 5
+    boxes = [(x - 15, 36, x + 30, 88) for x in (66, 212, 523)]
+    for x in (66, 212):
+        g[48:81, x : x + 6] = 12
+    g[41:65, 523:529] = 12
+    g[66:68, 385:409] = 12
+    table = Region("table", (20, 20, 620, 180), 0.99)
+    assert detect(models(Reader(), [table]), Image.fromarray(g), boxes=boxes).boxes == boxes
