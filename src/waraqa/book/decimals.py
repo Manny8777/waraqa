@@ -12,7 +12,7 @@ import numpy as np
 from ..ocr import RECOGNIZE_WINDOW, Recognition, Waraqa, normalize_contrast
 
 DECIMAL = re.compile(r"[٠-٩]+٫[٠-٩]+")
-HAS_DECIMAL = re.compile(r"\d٫\d")
+HAS_DECIMAL = re.compile(r"\d\s*٫\s*\d")
 PUNCTUATION = re.compile(r"\d\s*[,،٬.]\s*\d")
 DELIMITER = re.compile(r"[()\[\]{}|+−%٪–—-]")
 ALTERNATIVE = re.compile(r"\d[^\d\s٫]\d")
@@ -46,7 +46,8 @@ def _frame(component: np.ndarray) -> bool:
             counts = np.bincount(along[side], minlength=length)
             if np.count_nonzero(counts) < 0.8 * length:
                 continue
-            thickness = np.median(counts[counts > 0])
+            # Estimate the thin part so that a digit fused to a rule cannot widen it.
+            thickness = np.percentile(counts[counts > 0], 10)
             if thickness > 0.1 * breadth:
                 continue
             # Fit the middle to avoid the perpendicular sides at corners.
@@ -159,9 +160,10 @@ def _choose(c: _Candidate, base: Recognition, probes: list[Recognition]) -> Deci
     for r in [base, *probes]:
         if DELIMITER.search(r.text) or PUNCTUATION.search(r.text):
             return Decision("other punctuation", density=c.density)
-        if r.text.isdigit() and r.text != digits:
+        compact = "".join(r.text.split())
+        if compact.isdigit() and compact != digits:
             return Decision("other digits", density=c.density)
-        if HAS_DECIMAL.search(r.text) and r.text != best.text:
+        if HAS_DECIMAL.search(compact) and compact != best.text:
             return Decision("other decimal", density=c.density)
     # A border in the original crop can itself produce a confident letter.
     # Keep a competing letter when it survives cropping out the borders.

@@ -182,3 +182,39 @@ def test_nested_prose_does_not_inherit_decimal_retry_from_outer_table():
     models = SimpleNamespace(reader=reader, english=None, layout=SimpleNamespace(detect=lambda im: regions))
     assert detect(models, image, boxes=[(18, 9, 78, 52)]).texts == ["٥٢"]
     assert reader.sizes == [1]
+
+
+def test_component_count_and_separator_position_must_both_match():
+    four = token()
+    four[18:35, 4:14] = 14
+    assert retry("", [read("٥٫٢٣")] * 3) is None
+    assert retry("", [read("٥٫٢٣")] * 3, four) is None
+    assert retry("", [read("٥٥٫٢")] * 3, four).text == "٥٥٫٢"
+
+
+def test_a_digit_touching_a_frame_cannot_be_discarded():
+    crop = token()
+    crop[18:34, 75:84] = crop[3:67, 83:86] = 14
+    assert retry("", [read("٥٫٢")] * 3, crop) is None
+    tall = token()
+    tall[3:67, 84:87] = tall[13:54, 81:84] = 14
+    assert retry("", [read("٥٫٢")] * 3, tall) is None
+
+
+@pytest.mark.parametrize("original", ["٥ ٥ ٥٫ ٥", "٥ ٢ ١", "٥ ٫ ٣"])
+def test_spaces_do_not_hide_disagreements_in_the_original_digits(original):
+    assert retry(original, [read("٥٫٢")] * 3) is None
+
+
+def test_roll_back_a_retry_that_would_reclassify_the_page_as_a_picture():
+    image = Image.fromarray(np.vstack([token()] * 8))
+    boxes = [(18, y + 9, 78, y + 52) for y in range(0, image.height, 70)]
+    regions = [Region("table", (1, 1, 98, 64), 0.99), Region("picture", (0, 0, *image.size), 0.9)]
+    original = "كلمة أخرى"
+    reader = Reader([read(original)] * len(boxes) + [read("٥٫٢")] * 3)
+    models = SimpleNamespace(reader=reader, english=None, layout=SimpleNamespace(detect=lambda im: regions))
+    found = detect(models, image, boxes=boxes)
+    assert reader.sizes == [8, 3]
+    assert found.texts == found.visuals == [original] * len(boxes)
+    page = build_page("p", image, found, SimpleNamespace(pairs=lambda *args: [])).page
+    assert [asset.label for asset in page.assets] == ["table"]

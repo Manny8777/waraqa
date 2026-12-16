@@ -18,9 +18,8 @@ from PIL import Image
 
 from ..alphabet import ARABIC_WORD_RE, strip_diacritics
 from ..ocr import Recognition, Waraqa, flatten_alpha, to_luma_image
-from . import rules
+from . import decimals, rules
 from .couplets import CoupletModel
-from .decimals import decisions
 from .english import EnglishReader, looks_english, maybe_english
 from .footnotes import apply_separator_rule
 from .geometry import Box, area, contains_center, iou, line_height
@@ -380,7 +379,7 @@ def _table_readings(
         owners = [t for t in tables if contains_center(t, b)]
         if len(owners) == 1 and contains_center(owners[0], tuple(map(round, b))):
             indices.append(i)
-    attempts = decisions(reader, [crops[i] for i in indices], [reads[i] for i in indices])
+    attempts = decimals.decisions(reader, [crops[i] for i in indices], [reads[i] for i in indices])
     replacements = {i: d.reading for i, d in zip(indices, attempts, strict=True) if d.reading}
     additions = [
         (b, r) for b, r in read_dashes(reader, gray, tables, det.boxes, det.texts) if _hint(b, kept) == Role.TABLE
