@@ -14,7 +14,7 @@ from ..ocr import RECOGNIZE_WINDOW, Recognition, Waraqa, normalize_contrast
 DECIMAL = re.compile(r"[٠-٩]+٫[٠-٩]+")
 HAS_DECIMAL = re.compile(r"\d\s*٫\s*\d")
 PUNCTUATION = re.compile(r"\d\s*[,،٬.]\s*\d")
-DELIMITER = re.compile(r"[()\[\]{}|+−%٪–—-]")
+DELIMITER = re.compile(r"[()\[\]{}|+±−%٪–—-]")
 ALTERNATIVE = re.compile(r"\d[^\d\s٫]\d")
 MARGINS = ((0.2, 0.4), (1, 1), (1, 0.25))
 
@@ -46,15 +46,23 @@ def _frame(component: np.ndarray) -> bool:
             counts = np.bincount(along[side], minlength=length)
             if np.count_nonzero(counts) < 0.8 * length:
                 continue
-            # Estimate the thin part so that a digit fused to a rule cannot widen it.
-            thickness = np.percentile(counts[counts > 0], 10)
-            if thickness > 0.1 * breadth:
+            # Corners and attached digits must not pull the fitted line
+            # toward ink that would then be discarded with the frame.
+            thickness = int(np.percentile(counts[counts > 0], 10))
+            thin = (counts > 0) & (counts <= thickness + 1)
+            if thickness > 0.1 * breadth or np.count_nonzero(thin) < 0.7 * length:
                 continue
-            # Fit the middle to avoid the perpendicular sides at corners.
-            middle = side & (along >= length // 4) & (along < length - length // 4)
-            slope, intercept = np.polyfit(along[middle], across[middle], 1)
-            if abs(slope) <= 0.1:
-                covered |= side & (np.abs(across - slope * along - intercept) <= thickness / 2 + 1)
+            fit = side & thin[along]
+            slope, intercept = np.polyfit(along[fit], across[fit], 1)
+            if abs(slope) > 0.1:
+                continue
+            # Only a sloping rule needs a pixel of rasterization leeway.
+            # A straight rule must keep the same width away from corners.
+            tilted = abs(slope) * length >= 1
+            if not tilted and np.ptp(counts[thin]):
+                continue
+            radius = (thickness - 1) / 2 + (1 if tilted else 0.5)
+            covered |= side & (np.abs(across - slope * along - intercept) <= radius)
     return bool(covered.all())
 
 

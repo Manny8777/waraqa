@@ -56,7 +56,7 @@ def test_return_a_whole_agreeing_reading_from_a_framed_crop(value, base):
     assert np.array_equal(image, prior)
 
 
-@pytest.mark.parametrize("alternative", ["٥٬٢", "٥،٢", "٥,٢", "5.2", "٥.٢", "٥٣", "٢٥", "٢٫٥", "٥ر٢"])
+@pytest.mark.parametrize("alternative", ["٥٬٢", "٥،٢", "٥,٢", "5.2", "٥.٢", "٥٣", "٢٥", "٢٫٥", "٥ر٢", "٥ ٫ ٣", "-٥٫٢"])
 def test_do_not_override_conflicting_readings(alternative):
     good = read("٥٫٢")
     assert retry("٥٢", [good, good, read(alternative)]) is None
@@ -120,7 +120,7 @@ def test_retry_does_not_change_an_existing_decimal_or_guess_a_three_digit_group(
     assert retry("١٢٣٤", [], grouped) is None
 
 
-@pytest.mark.parametrize("original", ["(٠ ٥٫)", "[٠ ٥٫]", "|٥٢|", "-٥٢", "٥٢−", "٥٢%"])
+@pytest.mark.parametrize("original", ["(٠ ٥٫)", "[٠ ٥٫]", "|٥٢|", "-٥٢", "٥٢−", "٥٢%", "±٥٢"])
 def test_never_drop_an_explicit_sign_or_delimiter(original):
     assert retry(original, [read("٥٫٢")] * 3) is None
 
@@ -142,7 +142,7 @@ def test_peripheral_glyphs_cannot_be_removed_as_a_frame(kind):
     if kind == "digit":
         image[2:68, 11:13] = image[2:68, 81:83] = 0
         image[20:29, 13:19] = 0
-    assert retry("٠ ٥", [read("٥٫٢")] * 3, image) is None
+    assert next(decisions(Reader([]), [image], [read("")])).reason == "shape"
 
 
 def test_use_the_cell_paper_color_for_all_three_margins():
@@ -192,13 +192,15 @@ def test_component_count_and_separator_position_must_both_match():
     assert retry("", [read("٥٥٫٢")] * 3, four).text == "٥٥٫٢"
 
 
-def test_a_digit_touching_a_frame_cannot_be_discarded():
+@pytest.mark.parametrize("left", [False, True])
+@pytest.mark.parametrize("width,overlap", [(9, 1), (3, 0), (3, 1), (2, 0), (1, 0)])
+def test_a_digit_touching_a_frame_cannot_be_discarded(left, width, overlap):
     crop = token()
-    crop[18:34, 75:84] = crop[3:67, 83:86] = 14
-    assert retry("", [read("٥٫٢")] * 3, crop) is None
-    tall = token()
-    tall[3:67, 84:87] = tall[13:54, 81:84] = 14
-    assert retry("", [read("٥٫٢")] * 3, tall) is None
+    crop[3:67, 84:87] = 14
+    crop[13:54, 84 + overlap - width : 84 + overlap] = 14
+    if left:
+        crop = crop[:, ::-1].copy()
+    assert next(decisions(Reader([]), [crop], [read("")])).reason == "shape"
 
 
 @pytest.mark.parametrize("original", ["٥ ٥ ٥٫ ٥", "٥ ٢ ١", "٥ ٫ ٣"])
