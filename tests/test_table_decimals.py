@@ -6,9 +6,11 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from waraqa.book.analyze import detect
+from waraqa.book import export
+from waraqa.book.analyze import build_page, detect
 from waraqa.book.decimals import decisions
 from waraqa.book.layout_detector import Region
+from waraqa.book.render import BookRenderer
 from waraqa.ocr import RECOGNIZE_WINDOW, Recognition
 
 
@@ -116,3 +118,67 @@ def test_retry_does_not_change_an_existing_decimal_or_guess_a_three_digit_group(
     grouped[18:34, 75:81] = 14
     grouped[17:34, 85:91] = 14
     assert retry("١٢٣٤", [], grouped) is None
+
+
+@pytest.mark.parametrize("original", ["(٠ ٥٫)", "[٠ ٥٫]", "|٥٢|", "-٥٢", "٥٢−", "٥٢%"])
+def test_never_drop_an_explicit_sign_or_delimiter(original):
+    assert retry(original, [read("٥٫٢")] * 3) is None
+
+
+@pytest.mark.parametrize("kind", ["parentheses", "bars", "brackets", "joined", "digit"])
+def test_peripheral_glyphs_cannot_be_removed_as_a_frame(kind):
+    image = token()
+    for x in (11, 81):
+        image[10:61, x : x + 2] = 0
+        if kind == "brackets":
+            image[10:12, x : x + 6] = image[59:61, x : x + 6] = 0
+        if kind == "parentheses":
+            for j in range(10, 61):
+                image[j, x : x + 2] = 230
+                offset = (j - 35) ** 2 // 100
+                image[j, x + offset : x + offset + 2] = 0
+    if kind == "joined":
+        image[60:62, 3:97] = 0
+    if kind == "digit":
+        image[2:68, 11:13] = image[2:68, 81:83] = 0
+        image[20:29, 13:19] = 0
+    assert retry("٠ ٥", [read("٥٫٢")] * 3, image) is None
+
+
+def test_use_the_cell_paper_color_for_all_three_margins():
+    seen = []
+
+    def recognize(crops, **options):
+        seen.extend(crops)
+        return [read("٥٫٢")] * len(seen)
+
+    crop = token()
+    crop[crop == 230] = 200
+    decision = next(decisions(SimpleNamespace(recognize=recognize), [crop], [read("٥٢")]))
+    assert decision.reading.text == "٥٫٢"
+    assert len(seen) == 3 and all(np.all(view[[0, -1]] == 200) for view in seen)
+
+
+def test_exact_logical_values_and_visuals_survive_the_page_and_table_export():
+    values = ["٥٫٤", "٥٫٢", "٥٫٠", "٥٫٢", "٥٫١"]
+    image = Image.fromarray(np.vstack([token()] * len(values)))
+    boxes = [(18, y + 9, 78, y + 52) for y in range(0, image.height, 70)]
+    region = Region("table", (2, 2, 98, image.height - 2), 0.99)
+    readings = [read(t) for t in ["٤ره", "٥٢", "..", "٥٢", "١ر٥"]]
+    reader = Reader(readings + [read(t) for t in values for _ in range(3)])
+    models = SimpleNamespace(reader=reader, english=None, layout=SimpleNamespace(detect=lambda im: [region]))
+    found = detect(models, image, boxes=boxes)
+    page = build_page("p", image, found, SimpleNamespace(pairs=lambda *args: [])).page
+    assert [(line.text, line.visual) for line in page.lines] == list(zip(values, values))
+    assert page.assets[0].cells == [[v] for v in values]
+    table = next(b for b in export.blocks(BookRenderer().render([page])) if b.kind == "table")
+    assert table.rows == [[v] for v in values]
+
+
+def test_nested_prose_does_not_inherit_decimal_retry_from_outer_table():
+    image = Image.fromarray(token())
+    regions = [Region("table", (1, 1, 98, 64), 0.99), Region("text", (12, 6, 85, 57), 0.8)]
+    reader = Reader([read("٥٢")])
+    models = SimpleNamespace(reader=reader, english=None, layout=SimpleNamespace(detect=lambda im: regions))
+    assert detect(models, image, boxes=[(18, 9, 78, 52)]).texts == ["٥٢"]
+    assert reader.sizes == [1]

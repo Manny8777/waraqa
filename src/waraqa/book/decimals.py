@@ -14,6 +14,8 @@ from ..ocr import RECOGNIZE_WINDOW, Recognition, Waraqa, normalize_contrast
 DECIMAL = re.compile(r"[٠-٩]+٫[٠-٩]+")
 HAS_DECIMAL = re.compile(r"\d٫\d")
 PUNCTUATION = re.compile(r"\d\s*[,،٬.]\s*\d")
+DELIMITER = re.compile(r"[()\[\]{}|+−%٪–—-]")
+ALTERNATIVE = re.compile(r"\d[^\d\s٫]\d")
 MARGINS = ((0.2, 0.4), (1, 1), (1, 0.25))
 
 
@@ -30,6 +32,29 @@ class _Candidate:
     count: int
     index: int
     density: float
+    paper: int
+
+
+def _frame(component: np.ndarray) -> bool:
+    # A real rule continues almost across the crop. A pair of brackets
+    # or a digit touching a rule must not disappear with the border.
+    height, width = component.shape
+    ys, xs = np.nonzero(component)
+    covered = np.zeros(len(xs), dtype=bool)
+    for along, across, length, breadth in ((xs, ys, width, height), (ys, xs, height, width)):
+        for side in (across < breadth // 4, across >= breadth - breadth // 4):
+            counts = np.bincount(along[side], minlength=length)
+            if np.count_nonzero(counts) < 0.8 * length:
+                continue
+            thickness = np.median(counts[counts > 0])
+            if thickness > 0.1 * breadth:
+                continue
+            # Fit the middle to avoid the perpendicular sides at corners.
+            middle = side & (along >= length // 4) & (along < length - length // 4)
+            slope, intercept = np.polyfit(along[middle], across[middle], 1)
+            if abs(slope) <= 0.1:
+                covered |= side & (np.abs(across - slope * along - intercept) <= thickness / 2 + 1)
+    return bool(covered.all())
 
 
 def _parts(mask: np.ndarray) -> list[tuple[int, int, int, int]]:
@@ -37,16 +62,16 @@ def _parts(mask: np.ndarray) -> list[tuple[int, int, int, int]]:
     _, labels, stats, _ = cv2.connectedComponentsWithStats(mask.astype(np.uint8))
     parts = []
     borders = []
+    core = labels[height // 4 : height - height // 4, width // 4 : width - width // 4]
     for k, (x, y, w, h, pixels) in enumerate(stats[1:].tolist(), 1):
         if pixels < 4:
             continue
         # A slightly tilted rule spans many scanlines. An L-shaped frame
         # may surround the number even though none of its ink touches it.
-        if (h >= 0.7 * height or w >= 0.7 * width) and pixels <= 0.12 * height * width:
-            core = labels[height // 4 : height - height // 4, width // 4 : width - width // 4]
-            if not (core == k).any():
-                borders.append(k)
-                continue
+        long = h >= 0.7 * height or w >= 0.7 * width
+        if long and pixels <= 0.12 * height * width and not (core == k).any():
+            borders.append(k)
+            continue
         parts.append((x, y, x + w, y + h))
     if not 3 <= len(parts) <= 12:
         return []
@@ -61,6 +86,8 @@ def _parts(mask: np.ndarray) -> list[tuple[int, int, int, int]]:
         for k in borders:
             _, _, w, h, _ = stats[k]
             if w < 1.5 * (right - left) and h < 1.5 * (bottom - top):
+                return []
+            if not _frame(labels == k):
                 return []
         if np.isin(labels[top:bottom, left:right], borders).any():
             return []
@@ -105,13 +132,15 @@ def _candidate(crop: np.ndarray) -> _Candidate | None:
     index = marks[0]
     left, top, right, bottom = parts[index]
     density = float(mask[top:bottom, left:right].mean())
-    return _Candidate(gray[y0:y1, x0:x1], len(parts), index, density)
+    return _Candidate(gray[y0:y1, x0:x1], len(parts), index, density, round(paper))
 
 
-def _views(candidate: _Candidate):
+def _views(candidate: _Candidate) -> Iterator[np.ndarray]:
     height = len(candidate.ink)
     for v, h in MARGINS:
-        yield np.pad(candidate.ink, ((round(v * height),) * 2, (round(h * height),) * 2), constant_values=255)
+        yield np.pad(
+            candidate.ink, ((round(v * height),) * 2, (round(h * height),) * 2), constant_values=candidate.paper
+        )
 
 
 def _choose(c: _Candidate, base: Recognition, probes: list[Recognition]) -> Decision:
@@ -128,7 +157,7 @@ def _choose(c: _Candidate, base: Recognition, probes: list[Recognition]) -> Deci
     best = max(good, key=lambda r: r.confidence)
     digits = best.text.replace("٫", "")
     for r in [base, *probes]:
-        if PUNCTUATION.search(r.text):
+        if DELIMITER.search(r.text) or PUNCTUATION.search(r.text):
             return Decision("other punctuation", density=c.density)
         if r.text.isdigit() and r.text != digits:
             return Decision("other digits", density=c.density)
@@ -136,7 +165,7 @@ def _choose(c: _Candidate, base: Recognition, probes: list[Recognition]) -> Deci
             return Decision("other decimal", density=c.density)
     # A border in the original crop can itself produce a confident letter.
     # Keep a competing letter when it survives cropping out the borders.
-    if any(r.confidence >= 0.9 and len(r.text) == c.count and re.search(r"\d[^\d\s٫]\d", r.text) for r in probes):
+    if any(r.confidence >= 0.9 and len(r.text) == c.count and ALTERNATIVE.search(r.text) for r in probes):
         return Decision("other letter", density=c.density)
     return Decision("accepted", best, c.density)
 

@@ -373,14 +373,13 @@ def _table_readings(
     tables = [_asset_box(r) for r in _asset_regions(kept) if r.label == "table"]
     if not tables:
         return det
-    indices = [
-        i
-        for i, b in enumerate(det.boxes)
-        if i not in det.english
-        and _hint(b, kept) == Role.TABLE
-        and sum(contains_center(t, b) for t in tables) == 1
-        and any(contains_center(t, b) and contains_center(t, tuple(map(round, b))) for t in tables)
-    ]
+    indices = []
+    for i, b in enumerate(det.boxes):
+        if i in det.english or _hint(b, kept) != Role.TABLE:
+            continue
+        owners = [t for t in tables if contains_center(t, b)]
+        if len(owners) == 1 and contains_center(owners[0], tuple(map(round, b))):
+            indices.append(i)
     attempts = decisions(reader, [crops[i] for i in indices], [reads[i] for i in indices])
     replacements = {i: d.reading for i, d in zip(indices, attempts, strict=True) if d.reading}
     additions = [
