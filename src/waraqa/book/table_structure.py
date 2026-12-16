@@ -17,6 +17,12 @@ from .tables import Cell
 
 Interior = tuple[int, int, int, int]
 
+# Treat even faint traces on 8-bit paper as possible dividers.
+PAPER_TOLERANCE = 6
+# Interrupted rules can be sparse. Require stronger evidence inside text.
+BROKEN_COVERAGE = 0.25
+SOLID_COVERAGE = 0.6
+
 
 @dataclass(frozen=True)
 class Opening:
@@ -140,7 +146,7 @@ def _clear_join(gray: np.ndarray, grid: PrintedGrid, cell: Opening, lines: Seque
     start, stop = left - x0 - 2, right - x0 + 2
     strip = interior[:, start:stop]
     paper = np.percentile(interior, 90, axis=1)
-    trace = (strip < paper[:, None] - 6) | (strip <= grid.threshold)
+    trace = (strip < paper[:, None] - PAPER_TOLERANCE) | (strip <= grid.threshold)
     if not trace.any():
         return True
     if len(content) != 1:
@@ -160,17 +166,28 @@ def _clear_join(gray: np.ndarray, grid: PrintedGrid, cell: Opening, lines: Seque
 
 
 def _has_separator(gray: np.ndarray, cell: Opening, line: Box) -> bool:
-    # A dashed or washed-out separator may only survive in one cell.
     x, y, right, bottom = cell.box
     pixels = gray[y:bottom, x:right]
-    dark = pixels < np.percentile(pixels, 90) - 6
-    # A long stroke is suspicious even inside a generous line box.
-    if np.any(dark[1:-1].mean(axis=1) > 0.6):
+    # The first and last interior scanlines can still be antialiased rule edges.
+    dark = (pixels < np.percentile(pixels, 90) - PAPER_TOLERANCE)[1:-1]
+    width = right - x
+    # A wide text box can hide even a full dotted rule. Look for ink
+    # reaching both ends on the same scanline, as well as solid strokes.
+    edge = width // 5
+    spans = dark[:, 1:edge].any(axis=1) & dark[:, -edge:-1].any(axis=1)
+    coverage = dark.mean(axis=1)
+    if np.any(spans & (coverage >= 0.2)) or np.any(coverage > SOLID_COVERAGE):
         return True
+
+    # Count partially obscured strokes against the exposed paper, with
+    # a minimum sample so that a single speck in a sliver cannot qualify.
     left = max(0, math.floor(line[0]) - x)
-    top = max(0, math.floor(line[1]) - y)
-    dark[top : math.ceil(line[3]) - y, left : math.ceil(line[2]) - x] = False
-    return bool(np.any(dark[1:-1].mean(axis=1) > 0.25))
+    end = min(width, math.ceil(line[2]) - x)
+    band = slice(max(0, math.floor(line[1]) - y - 1), math.ceil(line[3]) - y - 1)
+    dark[band, left:end] = False
+    exposed = np.full(len(dark), width)
+    exposed[band] = max(edge, width - (end - left))
+    return bool(np.any(dark.sum(axis=1) >= BROKEN_COVERAGE * exposed))
 
 
 def _one_band_per_row(gray: np.ndarray, grid: PrintedGrid, lines: Sequence[Box]) -> bool:
@@ -184,7 +201,7 @@ def _one_band_per_row(gray: np.ndarray, grid: PrintedGrid, lines: Sequence[Box])
         if len(row) != n:
             return False
         occupied = sorted(by_y[i * n : (i + 1) * n], key=lambda b: center(b)[0])
-        if not all(contains_center(c.box, b) for c, b in zip(row, occupied)):
+        if not all(area(b) and contains_center(c.box, b) for c, b in zip(row, occupied)):
             return False
         overlap = min(b[3] for b in occupied) - max(b[1] for b in occupied)
         if overlap < 0.25 * min(b[3] - b[1] for b in occupied):

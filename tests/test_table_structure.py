@@ -210,3 +210,26 @@ def test_layout_and_prediction_centers_must_agree_with_the_printed_grid():
     for misplaced in [(138, 22, 194, 89), (28, 104, 110, 132)]:
         raw = [Cell(misplaced, 0, 0), *cells[1:]]
         assert reconcile_cells(raw, image, BOX, [LABEL]) == raw
+
+
+@pytest.mark.parametrize("on,off", [(6, 6), (2, 2), (1, 2), (3, 9)])
+@pytest.mark.parametrize("inset", [20, 3])
+def test_dotted_separator_survives_wide_text_boxes(on, off, inset):
+    image = drawing(XS, YS)
+    cells = predictions(XS, [20, 55, 95, 160, 240])
+    lines = [(x + inset, 52, end - inset, 79) for x, end in zip(XS, XS[1:])]
+    lines += [(x + 10, y, x + 50, y + 24) for y in (110, 183) for x in XS[:-1]]
+    assert len(reconcile_cells(cells, image, BOX, lines)) == 12
+    for x in range(20, 420, on + off):
+        image[55, x : x + on] = 0
+    assert printed_grid(image, BOX) is not None
+    assert reconcile_cells(cells, image, BOX, lines) == cells
+
+
+def test_short_partial_rule_is_measured_against_the_exposed_paper():
+    cells = predictions(XS, [20, 55, 95, 160, 240])
+    lines = [(x + 24, y, end - 8, y + 26) for y in (50, 110, 185) for x, end in zip(XS, XS[1:])]
+    image = drawing(XS, YS)
+    assert len(reconcile_cells(cells, image, BOX, lines)) == 12
+    image[55, 22:39] = 0
+    assert reconcile_cells(cells, image, BOX, lines) == cells
