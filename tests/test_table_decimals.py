@@ -65,6 +65,24 @@ def test_do_not_override_conflicting_readings(alternative):
         assert retry(alternative, [good] * 3) is None
 
 
+@pytest.mark.parametrize("visual", ["٥٬ ٠", "٥ ٬٠", "٥, .", "٥، .", "٥,و .", "٥ . ٠"])
+def test_preserve_visible_separators_even_when_a_zero_reads_as_a_dot(visual):
+    original = Recognition(logical_from_visual(visual), visual, 0.9)
+    good = read("٥٫٠")
+    for base, probes in [(original, [good] * 3), (read(""), [good, good, original])]:
+        decision = next(decisions(Reader(probes), [token()], [base]))
+        assert decision.reason == "other punctuation"
+
+
+def test_a_dense_comma_cannot_be_joined_into_a_decimal_by_agreeing_probes():
+    image = token()
+    image[29:35, 42:48] = 14
+    # Blurred commas and thousands marks can already read as a spaced ٫.
+    for original in ["٥ ٫ ٥", "٥٫ ٥", "٥ر٥"]:
+        base = Recognition(logical_from_visual(original), original, 0.9)
+        assert next(decisions(Reader([]), [image], [base])).reason == "flooded"
+
+
 def test_single_or_low_confidence_probe_and_wrong_glyph_count_are_insufficient():
     for answers in [[read("٥٫٢"), read("٥٫٢", 0.74), read("")], [read("٥٫٢٣")] * 3, [read("5.2")] * 3]:
         assert retry("٥٢", answers) is None
@@ -130,7 +148,7 @@ def test_never_drop_an_explicit_sign_or_delimiter(original):
 def test_peripheral_glyphs_cannot_be_removed_as_a_frame(kind):
     image = token()
     top, bottom = (5, 65) if kind in ("brackets", "parentheses") else (10, 61)
-    for x in (11, 81):
+    for x in (11, 87):
         image[top:bottom, x : x + 2] = 0
         if kind == "brackets":
             image[top : top + 2, x : x + 6] = image[bottom - 2 : bottom, x : x + 6] = 0
@@ -142,7 +160,7 @@ def test_peripheral_glyphs_cannot_be_removed_as_a_frame(kind):
     if kind == "joined":
         image[60:62, 3:97] = 0
     if kind == "digit":
-        image[2:68, 11:13] = image[2:68, 81:83] = 0
+        image[2:68, 11:13] = image[2:68, 87:89] = 0
         image[20:29, 13:19] = 0
     assert next(decisions(Reader([]), [image], [read("")])).reason == "shape"
 
@@ -153,6 +171,20 @@ def test_bars_inside_a_tight_line_are_not_vertical_rules():
     # These symbols span almost the full height and lie in the outer
     # quarters of the width, just inside the text rather than the frame.
     image[2:68, 22:24] = image[2:68, 116:118] = 14
+    assert next(decisions(Reader([]), [image], [read("")])).reason == "shape"
+
+
+def test_close_vertical_rules_must_continue_across_a_horizontal_rule():
+    # The line detector can include the rules of a tightly padded cell.
+    image = np.pad(token(), ((0, 0), (20, 20)), constant_values=230)
+    image[2:61, 22:24] = image[2:61, 116:118] = 14
+    image[59:61, 5:135] = 14
+    assert next(decisions(Reader([]), [image], [read("")])).reason == "shape"
+    image[61:67, 22:24] = 14
+    assert next(decisions(Reader([]), [image], [read("")])).reason == "shape"
+    image[61:67, 116:118] = 14
+    assert retry("", [read("٥٫٢")] * 3, image).text == "٥٫٢"
+    image[17:35, 24] = 14
     assert next(decisions(Reader([]), [image], [read("")])).reason == "shape"
 
 

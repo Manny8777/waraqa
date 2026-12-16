@@ -13,10 +13,14 @@ from ..ocr import RECOGNIZE_WINDOW, Recognition, Waraqa, normalize_contrast
 
 DECIMAL = re.compile(r"[٠-٩]+٫[٠-٩]+")
 HAS_DECIMAL = re.compile(r"\d٫\d")
-PUNCTUATION = re.compile(r"\d\s*[,،٬.]\s*\d")
-DELIMITER = re.compile(r"[()\[\]{}|+±−%٪–—-]")
+# A dot can be a misread zero, even in a reading of just two dots.
+PUNCTUATION = re.compile(r"[()\[\]{}|+±−%٪–—,،٬-]|\d\.\d")
 ALTERNATIVE = re.compile(r"\d[^\d\s٫]\d")
 MARGINS = ((0.2, 0.4), (1, 1), (1, 0.25))
+RULE_COVERAGE = 0.8
+# Blurred commas and thousands marks can fool all three views.
+# Require at least as much paper as ink in the separator.
+MAX_DENSITY = 0.5
 
 
 @dataclass
@@ -40,14 +44,13 @@ def _frame(component: np.ndarray) -> bool:
     # or a digit touching a rule must not disappear with the border.
     height, width = component.shape
     ys, xs = np.nonzero(component)
-    # The line crop adds side margins proportional to text height.
-    # On wide crops, a quarter of the width can include enclosing bars.
-    margin = min(height, width) // 4
     covered = np.zeros(len(xs), dtype=bool)
     for along, across, length, breadth in ((xs, ys, width, height), (ys, xs, height, width)):
+        margin = breadth // 4
+        edge = np.minimum(across, breadth - 1 - across)
         for side in (across < margin, across >= breadth - margin):
             counts = np.bincount(along[side], minlength=length)
-            if np.count_nonzero(counts) < 0.8 * length:
+            if np.count_nonzero(counts) < RULE_COVERAGE * length:
                 continue
             # Fit only the narrowest cross sections. Even a single extra
             # pixel from a touching digit can shift the fitted center.
@@ -56,6 +59,12 @@ def _frame(component: np.ndarray) -> bool:
             if thickness > 0.1 * breadth or np.count_nonzero(uniform) < 0.7 * length:
                 continue
             fit = side & uniform[along]
+            # A rule beyond the usual crop padding could be an enclosing
+            # bar. Require it to continue across a perpendicular rule.
+            if np.any(edge[fit] >= length // 4):
+                first, last = np.flatnonzero(uniform)[[0, -1]]
+                if not np.any(np.bincount(along)[first + 1 : last] >= RULE_COVERAGE * breadth):
+                    continue
             slope, intercept = np.polyfit(along[fit], across[fit], 1)
             if abs(slope) > 0.1:
                 continue
@@ -175,11 +184,11 @@ def _choose(c: _Candidate, base: Recognition, probes: list[Recognition]) -> Deci
     best = max(good, key=lambda r: r.confidence)
     digits = best.text.replace("٫", "")
     for r in [base, *probes]:
-        if DELIMITER.search(r.text) or PUNCTUATION.search(r.text):
-            return Decision("other punctuation", density=c.density)
         # Spaces can split a number into separate bidi runs. Compare the
         # digits in their printed order before those runs are reordered.
         compact = "".join(r.visual.split())
+        if PUNCTUATION.search(compact):
+            return Decision("other punctuation", density=c.density)
         if compact.isdigit() and compact != digits:
             return Decision("other digits", density=c.density)
         if HAS_DECIMAL.search(compact) and compact != best.text:
@@ -205,7 +214,7 @@ def decisions(reader: Waraqa, crops: Sequence[np.ndarray], orig: Sequence[Recogn
             item = _candidate(crop)
             if item is None:
                 batch.append(Decision("shape"))
-            elif item.density > 2 / 3:
+            elif item.density > MAX_DENSITY:
                 batch.append(Decision("flooded", density=item.density))
             else:
                 batch.append(item)
