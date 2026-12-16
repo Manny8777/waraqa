@@ -33,5 +33,5 @@ jobs:
           .venv/bin/ruff check .
           .venv/bin/ruff format --check .
 
-      - name: Run tests
+      - name: Run tests including offline table replay (model evaluation runs on manual dispatch)
         run: .venv/bin/pytest -q
