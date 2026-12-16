@@ -182,13 +182,6 @@ def _asset_regions(regions: list[Region]) -> list[Region]:
     return sorted(kept, key=lambda r: r.box[1])
 
 
-def _table_boxes(det: Detections, pixels: np.ndarray) -> list[Box]:
-    if not any(r.label == "table" and r.score >= ASSET_MIN_SCORE for r in det.regions):
-        return []
-    regions, _ = _filtered_regions(det, pixels)
-    return [_asset_box(r) for r in _asset_regions(regions) if r.label == "table"]
-
-
 def _asset_box(region: Region) -> Box:
     x0, y0, x1, y1 = region.box
     return int(x0), int(y0), int(x1), int(y1)
@@ -201,8 +194,13 @@ def detect(models: Models, gray: Image.Image, boxes: list[Box] | None = None) ->
     regions = models.layout.detect(gray.convert("RGB"))
     texts, visuals, english = _read(models, pixels, boxes)
     det = Detections(boxes, texts, visuals, english, regions)
-    tables = _table_boxes(det, pixels)
-    additions = read_dashes(models.reader, pixels, tables, boxes)
+    if not any(r.label == "table" and r.score >= ASSET_MIN_SCORE for r in regions):
+        return det
+    kept, texty = _filtered_regions(det, pixels)
+    tables = [_asset_box(r) for r in _asset_regions(kept) if r.label == "table"]
+    additions = [
+        (b, r) for b, r in read_dashes(models.reader, pixels, tables, boxes, texts) if _hint(b, kept) == Role.TABLE
+    ]
     if not additions:
         return det
     updated = Detections(
@@ -212,8 +210,8 @@ def detect(models: Models, gray: Image.Image, boxes: list[Box] | None = None) ->
         english,
         regions,
     )
-    # Text coverage and prose filters can change after recognition.
-    return updated if tables == _table_boxes(updated, pixels) else det
+    # A new non-word line can change which pictures count as prose.
+    return updated if _filtered_regions(updated, pixels) == (kept, texty) else det
 
 
 def build_page(
