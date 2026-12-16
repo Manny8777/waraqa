@@ -49,23 +49,22 @@ def _frame(component: np.ndarray) -> bool:
             counts = np.bincount(along[side], minlength=length)
             if np.count_nonzero(counts) < 0.8 * length:
                 continue
-            # Corners and attached digits must not pull the fitted line
-            # toward ink that would then be discarded with the frame.
-            thickness = int(np.percentile(counts[counts > 0], 10))
-            thin = (counts > 0) & (counts <= thickness + 1)
-            if thickness > 0.1 * breadth or np.count_nonzero(thin) < 0.7 * length:
+            # Fit only the narrowest cross sections. Even a single extra
+            # pixel from a touching digit can shift the fitted center.
+            thickness = counts[counts > 0].min()
+            uniform = counts == thickness
+            if thickness > 0.1 * breadth or np.count_nonzero(uniform) < 0.7 * length:
                 continue
-            fit = side & thin[along]
+            fit = side & uniform[along]
             slope, intercept = np.polyfit(along[fit], across[fit], 1)
             if abs(slope) > 0.1:
                 continue
-            # Only a sloping rule needs a pixel of rasterization leeway.
-            # A straight rule must keep the same width away from corners.
-            tilted = abs(slope) * length >= 1
-            if not tilted and np.ptp(counts[thin]):
-                continue
-            radius = (thickness - 1) / 2 + (1 if tilted else 0.5)
-            covered |= side & (np.abs(across - slope * along - intercept) <= radius)
+            # A constant-width rule can step by a pixel as it slopes.
+            # At a wider section, only a crossing rule can cover the
+            # extra ink. Keep the fitted strip strictly to its width.
+            distance = np.abs(across - (slope * along + intercept))
+            covered |= fit & (distance < (thickness + 1) / 2)
+            covered |= side & (distance < thickness / 2)
     return bool(covered.all())
 
 
@@ -144,8 +143,8 @@ def _candidate(crop: np.ndarray) -> _Candidate | None:
     index = marks[0]
     left, top, right, bottom = parts[index]
     mark = mask[top:bottom, left:right]
-    # A letter between digits can have the same bounds as the separator.
-    # Abstain if the widest stroke is only in the flaring lower curve.
+    # Require a strong upper stroke as in Amiri. In some fonts both ر
+    # and ٫ flare at the bottom, so this also skips genuine decimals.
     widths = mark.sum(axis=1)
     mid = len(widths) // 2
     if widths[:mid].max() < widths[mid:].max():

@@ -129,12 +129,13 @@ def test_never_drop_an_explicit_sign_or_delimiter(original):
 @pytest.mark.parametrize("kind", ["parentheses", "bars", "brackets", "joined", "digit"])
 def test_peripheral_glyphs_cannot_be_removed_as_a_frame(kind):
     image = token()
+    top, bottom = (5, 65) if kind in ("brackets", "parentheses") else (10, 61)
     for x in (11, 81):
-        image[10:61, x : x + 2] = 0
+        image[top:bottom, x : x + 2] = 0
         if kind == "brackets":
-            image[10:12, x : x + 6] = image[59:61, x : x + 6] = 0
+            image[top : top + 2, x : x + 6] = image[bottom - 2 : bottom, x : x + 6] = 0
         if kind == "parentheses":
-            for j in range(10, 61):
+            for j in range(top, bottom):
                 image[j, x : x + 2] = 230
                 offset = (j - 35) ** 2 // 100
                 image[j, x + offset : x + offset + 2] = 0
@@ -213,6 +214,39 @@ def test_a_digit_touching_a_frame_cannot_be_discarded(left, width, overlap):
     assert next(decisions(Reader([]), [crop], [read("")])).reason == "shape"
 
 
+@pytest.mark.parametrize("left", [False, True])
+@pytest.mark.parametrize("rule", ["stepped", "rotated", "corner", "shared", "tall"])
+def test_one_extra_pixel_of_ink_cannot_widen_a_frame(rule, left):
+    crop = token()
+    if rule == "stepped":
+        for y in range(3, 67):
+            x = 88 + round((y - 35) * np.tan(np.deg2rad(1.5)))
+            crop[y, x : x + 3] = 14
+        assert retry("", [read("٥٫٢")] * 3, crop).text == "٥٫٢"
+        # A two-pixel digit overlaps the rule by one, off its midpoint.
+        crop[18:35, 87:89] = 14
+    elif rule == "rotated":
+        crop[:, 88:91] = 14
+        crop[18:38, 87:90] = 14
+        crop = np.asarray(Image.fromarray(crop).rotate(0.7, resample=Image.Resampling.BILINEAR, fillcolor=230))
+    elif rule == "corner":
+        crop[1:57, 88:91] = crop[53:57, 5:91] = 14
+        assert retry("", [read("٥٫٢")] * 3, crop).text == "٥٫٢"
+        crop[1:23, 87] = 14
+    elif rule == "shared":
+        crop[3:67, 88:91] = crop[5:32, 87] = crop[38:65, 91] = 14
+    else:
+        # More than 90% of the rule is joined to a tall stroke.
+        for y in range(70):
+            x = 88 + round((y - 35) * np.tan(np.deg2rad(2)))
+            crop[y, x : x + 3] = 14
+            if 2 <= y < 68:
+                crop[y, x - 1] = 14
+    if left:
+        crop = crop[:, ::-1].copy()
+    assert next(decisions(Reader([]), [crop], [read("")])).reason == "shape"
+
+
 @pytest.mark.parametrize(
     "visual,agrees",
     [("٥ ٠", True), ("٥ ٫ ٠", True), ("٠ ٥", False), ("٠ ٫ ٥", False), ("٥ ٠ ١", False), ("٥ ٥ ٥٫ ٥", False)],
@@ -239,10 +273,10 @@ def test_roll_back_a_retry_that_would_reclassify_the_page_as_a_picture():
     assert [asset.label for asset in page.assets] == ["table"]
 
 
-def test_a_flared_letter_between_digits_is_not_decimal_evidence():
+def test_abstain_when_a_letter_and_a_decimal_can_share_the_same_lower_curve():
     image = token()
-    # Matching OCR probes alone cannot distinguish the curved letter
-    # from a separator. Its lower stroke fans out instead of tapering.
+    # Both ر and a genuine ٫ can widen at the bottom in Scheherazade New.
+    # Even unanimous probes cannot resolve that ambiguity.
     probes = [read("١٫٤")] * 3
     assert retry("٤ر١", probes, image).text == "١٫٤"
     image[42, 39:46] = 14
