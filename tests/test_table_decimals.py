@@ -19,13 +19,19 @@ def token(*, frame=False):
     page = np.full((70, 100), 230, np.uint8)
     page[18:35, 22:32] = 14
     page[15:33, 59:70] = 14
-    for j in range(14):
-        left = 45 - j // 3
+    for j, left in enumerate([43, 44, 45, 45, 45, 45, 45, 45, 44, 44, 43, 42, 42, 41]):
         page[29 + j, left : left + 3] = 14
     if frame:
         page[3:67, 87:90] = 14
         page[58:61, 5:94] = 14
     return page
+
+
+def mirror_frame(crop):
+    # Keep the decimal hook facing the same way when testing the left edge.
+    mirrored = crop[:, ::-1].copy()
+    mirrored[:, 20:-20] = crop[:, 20:-20]
+    return mirrored
 
 
 def read(text, confidence=0.95):
@@ -65,7 +71,7 @@ def test_do_not_override_conflicting_readings(alternative):
         assert retry(alternative, [good] * 3) is None
 
 
-@pytest.mark.parametrize("visual", ["٥٬ ٠", "٥ ٬٠", "٥, .", "٥، .", "٥,و .", "٥ . ٠"])
+@pytest.mark.parametrize("visual", ["٥٬ ٠", "٥ ٬٠", "٥, .", "٥، .", "٥,و .", "٥ . ٠", "٥؍٠"])
 def test_preserve_visible_separators_even_when_a_zero_reads_as_a_dot(visual):
     original = Recognition(logical_from_visual(visual), visual, 0.9)
     good = read("٥٫٠")
@@ -81,6 +87,21 @@ def test_a_dense_comma_cannot_be_joined_into_a_decimal_by_agreeing_probes():
     for original in ["٥ ٫ ٥", "٥٫ ٥", "٥ر٥"]:
         base = Recognition(logical_from_visual(original), original, 0.9)
         assert next(decisions(Reader([]), [image], [base])).reason == "flooded"
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [
+        # The date slash and a thinned thousands mark in Noto Naskh Bold.
+        [".....#", "....##", "...###", "..####", "..###.", ".####.", ".###..", "###...", "###...", "##....", "##...."],
+        ["..##..", ".####.", "#####.", ".#####", "....#.", "....#.", "....#.", "...#..", "..#...", ".#....", "#....."],
+    ],
+)
+def test_a_diagonal_or_thinned_mark_cannot_turn_into_a_decimal(rows):
+    image = np.full((70, 100), 230, np.uint8)
+    image[32:48, 31:41] = image[32:48, 53:63] = 14
+    image[43:54, 44:50] = [[14 if ch == "#" else 230 for ch in row] for row in rows]
+    assert next(decisions(Reader([]), [image], [read("٥ر٥")])).reason == "shape"
 
 
 def test_single_or_low_confidence_probe_and_wrong_glyph_count_are_insufficient():
@@ -188,6 +209,18 @@ def test_close_vertical_rules_must_continue_across_a_horizontal_rule():
     assert next(decisions(Reader([]), [image], [read("")])).reason == "shape"
 
 
+def test_rows_of_a_thick_crossbar_do_not_prove_a_rule_continues_past_it():
+    image = token()[7:53, :75].copy()
+    image[:, 51:62] = image[:, 59:70].copy()
+    image[:, 62:] = 230
+    # The upright ends exactly at the edge of the side band. Only its
+    # own three pixels of the horizontal rule fall within that band.
+    image[2:40, 15:18] = image[38:40, 15:75] = 14
+    assert next(decisions(Reader([]), [image], [read("")])).reason == "shape"
+    image[40:44, 15:18] = 14
+    assert retry("", [read("٥٫٢")] * 3, image).text == "٥٫٢"
+
+
 def test_use_the_cell_paper_color_for_all_three_margins():
     seen = []
 
@@ -242,7 +275,7 @@ def test_a_digit_touching_a_frame_cannot_be_discarded(left, width, overlap):
     crop[3:67, 88:91] = 14
     crop[13:54, 88 + overlap - width : 88 + overlap] = 14
     if left:
-        crop = crop[:, ::-1].copy()
+        crop = mirror_frame(crop)
     assert next(decisions(Reader([]), [crop], [read("")])).reason == "shape"
 
 
@@ -275,7 +308,7 @@ def test_one_extra_pixel_of_ink_cannot_widen_a_frame(rule, left):
             if 2 <= y < 68:
                 crop[y, x - 1] = 14
     if left:
-        crop = crop[:, ::-1].copy()
+        crop = mirror_frame(crop)
     assert next(decisions(Reader([]), [crop], [read("")])).reason == "shape"
 
 

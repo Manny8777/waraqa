@@ -14,7 +14,7 @@ from ..ocr import RECOGNIZE_WINDOW, Recognition, Waraqa, normalize_contrast
 DECIMAL = re.compile(r"[٠-٩]+٫[٠-٩]+")
 HAS_DECIMAL = re.compile(r"\d٫\d")
 # A dot can be a misread zero, even in a reading of just two dots.
-PUNCTUATION = re.compile(r"[()\[\]{}|+±−%٪–—,،٬-]|\d\.\d")
+PUNCTUATION = re.compile(r"[()\[\]{}|+±−%٪–—,،٬؍-]|\d\.\d")
 ALTERNATIVE = re.compile(r"\d[^\d\s٫]\d")
 MARGINS = ((0.2, 0.4), (1, 1), (1, 0.25))
 RULE_COVERAGE = 0.8
@@ -62,8 +62,9 @@ def _frame(component: np.ndarray) -> bool:
             # A rule beyond the usual crop padding could be an enclosing
             # bar. Require it to continue across a perpendicular rule.
             if np.any(edge[fit] >= length // 4):
-                first, last = np.flatnonzero(uniform)[[0, -1]]
-                if not np.any(np.bincount(along)[first + 1 : last] >= RULE_COVERAGE * breadth):
+                crossing = np.bincount(along, minlength=length) >= RULE_COVERAGE * breadth
+                support = np.flatnonzero(uniform & ~crossing)
+                if len(support) < 2 or not crossing[support[0] : support[-1]].any():
                     continue
             slope, intercept = np.polyfit(along[fit], across[fit], 1)
             if abs(slope) > 0.1:
@@ -114,6 +115,21 @@ def _parts(mask: np.ndarray) -> list[tuple[int, int, int, int]]:
     return parts
 
 
+def _has_hook(mark: np.ndarray) -> bool:
+    # In Amiri the stroke bends right before curling left. A date slash
+    # slopes left from the start. A thinned thousands mark can leave a
+    # large dot with almost no tail. Both can fool all three readings.
+    mid = len(mark) // 2
+    widths = mark.sum(axis=1)
+    head, tail = widths[:mid].max(), widths[mid:].max()
+    # This also skips genuine separators that flare at the bottom like ر.
+    if not head / 2 <= tail <= head:
+        return False
+    top = np.flatnonzero(mark[0])
+    middle = np.nonzero(mark[(len(mark) - 1) // 2 : mid + 1])[1]
+    return bool(middle.mean() >= top.mean())
+
+
 def _candidate(crop: np.ndarray) -> _Candidate | None:
     height, width = crop.shape
     if not 8 <= height <= 512 or not 8 <= width <= min(5 * height, 1024):
@@ -152,11 +168,7 @@ def _candidate(crop: np.ndarray) -> _Candidate | None:
     index = marks[0]
     left, top, right, bottom = parts[index]
     mark = mask[top:bottom, left:right]
-    # Require a strong upper stroke as in Amiri. In some fonts both ر
-    # and ٫ flare at the bottom, so this also skips genuine decimals.
-    widths = mark.sum(axis=1)
-    mid = len(widths) // 2
-    if widths[:mid].max() < widths[mid:].max():
+    if not _has_hook(mark):
         return None
     density = float(mark.mean())
     return _Candidate(gray[y0:y1, x0:x1], len(parts), index, density, round(paper))
