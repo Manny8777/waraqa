@@ -6,6 +6,7 @@ import numpy as np
 import pytest
 from PIL import Image
 
+from waraqa.bidi import logical_from_visual
 from waraqa.book import export
 from waraqa.book.analyze import build_page, detect
 from waraqa.book.decimals import decisions
@@ -145,6 +146,15 @@ def test_peripheral_glyphs_cannot_be_removed_as_a_frame(kind):
     assert next(decisions(Reader([]), [image], [read("")])).reason == "shape"
 
 
+def test_bars_inside_a_tight_line_are_not_vertical_rules():
+    image = np.pad(token(), ((0, 0), (20, 20)), constant_values=230)
+    assert retry("", [read("٥٫٢")] * 3, image).text == "٥٫٢"
+    # These symbols span almost the full height and lie in the outer
+    # quarters of the width, just inside the text rather than the frame.
+    image[2:68, 22:24] = image[2:68, 116:118] = 14
+    assert next(decisions(Reader([]), [image], [read("")])).reason == "shape"
+
+
 def test_use_the_cell_paper_color_for_all_three_margins():
     seen = []
 
@@ -196,16 +206,23 @@ def test_component_count_and_separator_position_must_both_match():
 @pytest.mark.parametrize("width,overlap", [(9, 1), (3, 0), (3, 1), (2, 0), (1, 0)])
 def test_a_digit_touching_a_frame_cannot_be_discarded(left, width, overlap):
     crop = token()
-    crop[3:67, 84:87] = 14
-    crop[13:54, 84 + overlap - width : 84 + overlap] = 14
+    crop[3:67, 88:91] = 14
+    crop[13:54, 88 + overlap - width : 88 + overlap] = 14
     if left:
         crop = crop[:, ::-1].copy()
     assert next(decisions(Reader([]), [crop], [read("")])).reason == "shape"
 
 
-@pytest.mark.parametrize("original", ["٥ ٥ ٥٫ ٥", "٥ ٢ ١", "٥ ٫ ٣"])
-def test_spaces_do_not_hide_disagreements_in_the_original_digits(original):
-    assert retry(original, [read("٥٫٢")] * 3) is None
+@pytest.mark.parametrize(
+    "visual,agrees",
+    [("٥ ٠", True), ("٥ ٫ ٠", True), ("٠ ٥", False), ("٠ ٫ ٥", False), ("٥ ٠ ١", False), ("٥ ٥ ٥٫ ٥", False)],
+)
+def test_spaces_cannot_change_the_printed_digit_order(visual, agrees):
+    spaced = Recognition(logical_from_visual(visual), visual, 0.9)
+    good = read("٥٫٠")
+    for base, probes in [(spaced, [good] * 3), (read(""), [good, good, spaced])]:
+        decision = next(decisions(Reader(probes), [token()], [base]))
+        assert decision.reading == (good if agrees else None)
 
 
 def test_roll_back_a_retry_that_would_reclassify_the_page_as_a_picture():

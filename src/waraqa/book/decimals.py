@@ -12,7 +12,7 @@ import numpy as np
 from ..ocr import RECOGNIZE_WINDOW, Recognition, Waraqa, normalize_contrast
 
 DECIMAL = re.compile(r"[٠-٩]+٫[٠-٩]+")
-HAS_DECIMAL = re.compile(r"\d\s*٫\s*\d")
+HAS_DECIMAL = re.compile(r"\d٫\d")
 PUNCTUATION = re.compile(r"\d\s*[,،٬.]\s*\d")
 DELIMITER = re.compile(r"[()\[\]{}|+±−%٪–—-]")
 ALTERNATIVE = re.compile(r"\d[^\d\s٫]\d")
@@ -40,9 +40,12 @@ def _frame(component: np.ndarray) -> bool:
     # or a digit touching a rule must not disappear with the border.
     height, width = component.shape
     ys, xs = np.nonzero(component)
+    # The line crop adds side margins proportional to text height.
+    # On wide crops, a quarter of the width can include enclosing bars.
+    margin = min(height, width) // 4
     covered = np.zeros(len(xs), dtype=bool)
     for along, across, length, breadth in ((xs, ys, width, height), (ys, xs, height, width)):
-        for side in (across < breadth // 4, across >= breadth - breadth // 4):
+        for side in (across < margin, across >= breadth - margin):
             counts = np.bincount(along[side], minlength=length)
             if np.count_nonzero(counts) < 0.8 * length:
                 continue
@@ -168,7 +171,9 @@ def _choose(c: _Candidate, base: Recognition, probes: list[Recognition]) -> Deci
     for r in [base, *probes]:
         if DELIMITER.search(r.text) or PUNCTUATION.search(r.text):
             return Decision("other punctuation", density=c.density)
-        compact = "".join(r.text.split())
+        # Spaces can split a number into separate bidi runs. Compare the
+        # digits in their printed order before those runs are reordered.
+        compact = "".join(r.visual.split())
         if compact.isdigit() and compact != digits:
             return Decision("other digits", density=c.density)
         if HAS_DECIMAL.search(compact) and compact != best.text:
