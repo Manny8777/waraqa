@@ -203,3 +203,8 @@ def test_hollow_marks_and_unreadable_neighbors_do_not_supply_evidence():
     assert detect(models(Reader()), hollow, boxes=list(PEERS)).boxes == PEERS
     unreadable = models(Reader(originals=["٩", ""]))
     assert detect(unreadable, drawing((226, 60, 24, 2)), boxes=list(PEERS)).boxes == PEERS
+
+
+def test_the_entire_stroke_must_clear_the_peer_baseline():
+    assert read((226, 61, 24, 4)).texts[-1] == "-"
+    assert read((226, 67, 24, 4)).boxes == PEERS

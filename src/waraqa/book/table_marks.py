@@ -35,7 +35,7 @@ def _peer_band(gray: np.ndarray, cell: Opening, threshold: float, text: str) -> 
 
 def _candidate(
     gray: np.ndarray, cell: Opening, threshold: float, typical: float, baseline: float
-) -> tuple[Box, float] | None:
+) -> tuple[Box, int, int] | None:
     left, top, right, bottom = cell.box
     pixels = gray[top:bottom, left:right]
     if np.ptp(pixels) < MIN_CONTRAST:
@@ -55,7 +55,8 @@ def _candidate(
     if w > 0.65 * typical or abs(cy - baseline) > 0.25 * typical:
         return None
     half = max(0.8 * w, 0.35 * typical) / 2
-    return (left + x, max(top, cy - half), left + x + w, min(bottom, cy + half)), cy
+    box = left + x, max(top, cy - half), left + x + w, min(bottom, cy + half)
+    return box, top + y, top + y + h - 1
 
 
 def dash_candidates(
@@ -87,7 +88,7 @@ def dash_candidates(
                 candidate = _candidate(gray, cell, grid.threshold, typical, baseline)
                 if not candidate:
                     continue
-                b, cy = candidate
+                b, first, last = candidate
                 if not contains_center(table, b) or sum(contains_center(t, b) for t in tables) != 1:
                     continue
                 if not contains_center(table, tuple(map(round, b))) or any(
@@ -96,8 +97,9 @@ def dash_candidates(
                     continue
                 if bands is None:
                     bands = [_peer_band(gray, peer, grid.threshold, text) for peer, _, text in peers]
-                # Clipping the crop can shift its center away from the ink.
-                if sum(band is not None and band[0] < cy < band[1] for band in bands) < 2:
+                # Compare actual ink scanlines. A clipped crop can lift a low
+                # mark, and the center alone can hide a thick baseline stroke.
+                if sum(band is not None and band[0] < first and last < band[1] for band in bands) < 2:
                     continue
                 x, y, right, end = cell.box
                 local = b[0] - x, b[1] - y, b[2] - x, b[3] - y
