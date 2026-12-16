@@ -18,6 +18,7 @@ Slot = tuple[int, int, Point]
 PAD = 8
 # Ignore near-uniform paper noise before applying Otsu to an 8-bit crop.
 MIN_CONTRAST = 16
+# A long run excludes most lettering and can still stop beside a merged cell.
 MIN_COVERAGE = 0.6
 
 
@@ -215,6 +216,7 @@ def _aligned(gray: np.ndarray, box: Sequence[float]) -> tuple[np.ndarray, Box, _
     if max(abs(a - b) for a, b in zip(box, bounds)) > max(2 * PAD, 0.02 * side):
         return None
     (cx, cy), (w, h), angle = cv2.minAreaRect(outer)
+    # OpenCV can report the tilt relative to either side of the rectangle.
     if abs(angle) > 45:
         w, h = h, w
         angle -= math.copysign(90, angle)

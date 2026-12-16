@@ -272,9 +272,8 @@ def test_wide_merged_title_near_border_is_not_a_crossing(angle):
     assert table.rows[0] == ["title"] and table.spans[0] == [(1, 4)]
 
 
-@pytest.mark.parametrize("options", [dict(angle=-3, missing=True), dict(angle=-7)])
-def test_uncertain_tilt_stays_with_geometry(options):
-    page, box, cells, move = tilted_grid(**options)
+def test_steep_tilt_stays_with_geometry():
+    page, box, cells, move = tilted_grid(-7)
     line = move(1160, 137, 1230, 153)
     assert place(page, cells=cells, line=line, layout=box) == place(None, cells=cells, line=line, layout=box)
 
@@ -302,3 +301,29 @@ def test_paper_next_to_the_page_edge_cannot_extend_a_partial_rule():
         page[20:221, x - 1 : x + 2] = 0
     page[119:122, 2:201] = 0
     assert place(page, layout=(2, 20, 336, 220)) == [["", ""], ["x", ""]]
+
+
+@pytest.mark.parametrize("obstruction", ["clipped", "borderless", "crossing", "impossible"])
+def test_rejected_tilt_cannot_pull_a_value_out_of_its_predicted_row(obstruction):
+    image, box, cells, move = tilted_grid(-3)
+    lines = [move(1160, 137, 1230, 153)]
+    if obstruction == "clipped":
+        image = image[: int(box[3]) - 4]
+    elif obstruction == "borderless":
+        image.fill(255)
+        image[168:172, 1170:1220] = 0
+    elif obstruction == "crossing":
+        lines.append(move(150, 142, 260, 178))
+    else:
+        lines.append((180, 104, 810, 107))
+    table = grid_table(cells, lines, ["value", "other"][: len(lines)], gray=image, table_box=box)
+    assert table.rows[1][0] == "value"
+
+
+def test_missing_bottom_border_disqualifies_tilted_columns_too():
+    page, box, cells, move = tilted_grid(-3, missing=True)
+    for cell in cells:
+        x, y, right, bottom = cell.box
+        cell.box = x - 45, y, right - 45, bottom
+    line = move(345, 98, 365, 118)
+    assert place(page, cells=cells, line=line, layout=box)[0][2] == "x"
