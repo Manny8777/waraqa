@@ -29,6 +29,7 @@ def test_replay_actual_shifted_predictions():
     geometry = grid_table(cells, boxes, tokens)
     dry, _ = placement(lines, matched, tokens, starts(geometry.rows, geometry.spans))
     assert dry["eligible"] == 24 and dry["wrong_column"] == 0
+    assert dry["correct"] == 23 and dry["wrong_row"] == 1
     table = grid_table(cells, boxes, tokens, gray=pixels, table_box=sample["box"])
     stats, issues = placement(lines, matched, tokens, starts(table.rows, table.spans))
     assert stats["correct"] == 24 and not issues
@@ -73,7 +74,7 @@ def test_scoring_separates_repeated_readings_from_assignment_and_order():
     ],
 )
 def test_detection_failures_are_distinct(boxes, expected):
-    case = dict(page=[50, 100], scale=1, angle=0, cells=[dict(box=[0, 0, 50, 100])])
+    case = dict(page=[50, 100], scale=1, angle=0, cells=[dict(row=0, col=0, box=[0, 0, 50, 100])])
     matched, issues = match(case, LINES, boxes)
     assert sorted(i["kind"] for i in issues) == expected
     assert any("price" in i["ids"] and i["kind"] == "missing" for i in issues)
@@ -83,7 +84,12 @@ def test_detection_failures_are_distinct(boxes, expected):
 
 
 def test_page_angle_is_inverted_and_boundary_center_is_excluded():
-    case = dict(page=[100, 100], scale=2, angle=90, cells=[dict(box=[0, 0, 50, 100]), dict(box=[50, 0, 100, 100])])
+    case = dict(
+        page=[100, 100],
+        scale=2,
+        angle=90,
+        cells=[dict(row=0, col=0, box=[0, 0, 50, 100]), dict(row=0, col=1, box=[50, 0, 100, 100])],
+    )
     lines = {"n": (0, 0, "١", (15, 25, 25, 35)), "m": (0, 1, "٢", (48, 70, 52, 75))}
     matched, issues = match(case, lines, [(50, 150, 70, 170), (140, 90, 150, 110)])
     assert matched == {"n": [0]}
@@ -117,6 +123,8 @@ def test_gates_reject_empty_control_and_lost_blank():
         exact_grids=1,
         references=19,
         image_correct=19,
+        image_ordered_rows=5,
+        image_correct_rtl=5,
         json_matches_pipeline=1,
         html_matches_pipeline=1,
         docx_matches_pipeline=1,
@@ -157,3 +165,115 @@ def test_missing_and_fallback_tables_remain_in_the_denominators():
     assert report["grid_source"] == "fallback"
     assert report["metrics"]["image_excluded"] == report["metrics"]["number_exact"] == 1
     assert report["metrics"]["image_fallback_pages"] == 1
+
+
+def test_conflicting_boxes_exclude_every_affected_reference():
+    case = dict(
+        page=[100, 100],
+        scale=1,
+        angle=0,
+        cells=[dict(row=0, col=0, box=[0, 0, 50, 100]), dict(row=0, col=1, box=[50, 0, 100, 100])],
+    )
+    for second in [(15, 10, 85, 20), (15, 10, 95, 20), (10, 10, 40, 45)]:
+        matched, errors = match(case, LINES, [(10, 10, 40, 20), second])
+        assert "upper" not in matched
+        kinds = {e["kind"] for e in errors if "upper" in e["ids"]}
+        assert "duplicate" in kinds and kinds & {"merged", "ambiguous"}
+
+
+def test_control_checks_do_not_cancel_out_or_pass_without_support():
+    m = dict(
+        one_table=1,
+        exact_grids=1,
+        references=15,
+        image_correct=15,
+        image_ordered_rows=4,
+        image_correct_rtl=4,
+        image_ordered_cells=3,
+        image_correct_cell_order=3,
+        json_matches_pipeline=1,
+        html_matches_pipeline=1,
+        docx_matches_pipeline=1,
+    )
+    assert not gates(dict(name="c-upright", metrics=m))
+    for changed in [
+        dict(image_ordered_cells=4),
+        dict(image_ordered_rows=0, image_correct_rtl=0),
+        dict(unmatched=1),
+        dict(split=1),
+        dict(replay_matches_pipeline=0),
+    ]:
+        assert gates(dict(name="c-upright", metrics=m | changed))
+
+
+def test_covered_row_is_observable_only_in_logical_export():
+    from eval.tables.grids import visible
+
+    logical = starts([["a", "b"], [], ["c", "d"]], [[(2, 1), (2, 1)], [], [(1, 1), (1, 1)]])
+    printed = starts([["a", "b"], ["c", "d"]], [])
+    assert visible(logical) == visible(printed)
+    partial = starts([["a", "b"], ["x"], ["c", "d"]], [[(2, 1), (1, 1)], [(1, 1)], [(1, 1), (1, 1)]])
+    assert visible(partial) == partial
+    with pytest.raises(ValueError, match="Overlapping"):
+        starts([["a", "b"], ["x"]], [[(1, 1), (2, 1)], [(1, 2)]])
+
+
+def test_reconciliation_keeps_raw_predictions_and_independent_denominators():
+    from eval.tables.metrics import reference
+    from eval.tables.pipeline import grid_status
+
+    boxes = [(65, 10, 85, 30), (12, 10, 28, 30)]
+    texts = ["٥٫٢", "٩"]
+    case = dict(
+        name="example",
+        split="development",
+        page=[100, 50],
+        angle=0,
+        scale=1,
+        cells=[
+            dict(
+                row=0,
+                col=i,
+                span=[1, 1],
+                box=[50 - 50 * i, 0, 100 - 50 * i, 50],
+                lines=[dict(id=str(i), text=t, box=b)],
+            )
+            for i, (b, t) in enumerate(zip(boxes, texts))
+        ],
+    )
+    fixed = [Cell((0, 0, 50, 50), 0, 0), Cell((50, 0, 100, 50), 0, 1)]
+    raw = [*fixed, Cell((0, 50, 50, 80), 1, 0), Cell((50, 50, 100, 80), 1, 1)]
+    asset = Asset("table", (0, 0, 100, 50), "x.png", 1, cells=[texts])
+    page = Page("x", 100, 50, [], [], [], [asset])
+    calls = [(fixed, boxes, texts, dict(table_box=asset.box))]
+    report = score_page(case, page, [raw], calls)
+    assert grid_status(report) == "newly_exact"
+    assert report["metrics"]["raw_extra_rows"] == 1
+    assert report["metrics"]["corrected_geometry_correct"] == 2
+    assert len(report["raw_predictions"][0]) == len(report["raw_replay"]) == 4
+    assert len(report["placements"][0]["cells"]) == 2
+    assert report["placements"][0]["table_box"] == asset.box
+    for predictions, inputs in [([[]], calls), ([], []), ([fixed], [(fixed, boxes, ["", ""], {})])]:
+        m = score_page(case, page, predictions, inputs)["metrics"]
+        for name in ("geometry", "image"):
+            assert m[name + "_printed"] == m[name + "_eligible"] + m[name + "_excluded"] == 2
+        assert m["raw_grids"] == m["grids"] == 1
+        assert m["decimal_printed"] == m["decimal_matched"] + m["decimal_unmatched"] == 1
+    page.assets.append(asset)
+    m = score_page(case, page, [fixed, fixed], calls * 2)["metrics"]
+    assert m["decimal_unmatched"] == m["raw_grids"] == m["excluded_pages"] == 1
+    case["cells"][1]["lines"][0]["id"] = "0"
+    with pytest.raises(ValueError, match="Duplicate reference ID"):
+        reference(case)
+
+
+def test_corrupt_input_rejected_before_model_load(tmp_path):
+    from eval.tables.pipeline import score
+    from eval.tables.resources import FONT_SHA, checked
+
+    manifest = tmp_path / "truth.json"
+    manifest.write_text(json.dumps(dict(schema=1, source="synthetic", font_sha256=FONT_SHA, cases=[])))
+    with pytest.raises(ValueError, match="Missing"):
+        score(tmp_path, tmp_path)
+    with pytest.raises(ValueError, match="checksum"):
+        checked(manifest, FONT_SHA)

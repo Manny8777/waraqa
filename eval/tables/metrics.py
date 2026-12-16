@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import math
+import re
 from collections import Counter, defaultdict
 
 from eval.benchmark import edit_distance
@@ -37,6 +38,12 @@ def _drawing_box(case, box):
     cx = width / 2 + math.cos(a) * dx - math.sin(a) * dy
     cy = height / 2 + math.sin(a) * dx + math.cos(a) * dy
     w, h = (box[2] - box[0]) / scale, (box[3] - box[1]) / scale
+    c, s = abs(math.cos(a)), abs(math.sin(a))
+    det = c * c - s * s
+    if abs(det) > 0.01:
+        dw, dh = (c * w - s * h) / det, (c * h - s * w) / det
+        if min(dw, dh) > 0:
+            w, h = dw, dh
     return cx - w / 2, cy - h / 2, cx + w / 2, cy + h / 2
 
 
@@ -45,38 +52,44 @@ def match(case, lines, boxes):
     mapped = [_drawing_box(case, b) for b in boxes]
     hits = defaultdict(list)
     issues = []
-    seen = set()
+    conflicts = set()
     for i, b in enumerate(mapped):
         # A wide detection can include two lines even when their midpoints fall in one cell.
         keys = [k for k, (_, _, _, ink) in lines.items() if contains_center(b, ink)]
         if not keys:
             keys = [k for k, (_, _, _, ink) in lines.items() if intersection_area(b, ink) >= 0.25 * area(ink)]
-        seen.update(keys)
+        for k in keys:
+            hits[k].append(i)
         if len(keys) > 1:
+            conflicts.update(keys)
             issues.append(dict(kind="merged", boxes=[i], ids=keys))
         elif not keys:
             issues.append(dict(kind="unmatched", boxes=[i], ids=[]))
         else:
             cell = [e for e in case["cells"] if contains_center(e["box"], b)]
-            if len(cell) != 1 or any(
-                abs(p - edge) < 0.25
-                for p, lo, hi in zip(center(b), cell[0]["box"][:2], cell[0]["box"][2:])
-                for edge in (lo, hi)
+            if (
+                len(cell) != 1
+                or (cell[0]["row"], cell[0]["col"]) != lines[keys[0]][:2]
+                or any(
+                    abs(p - edge) < 0.25
+                    for p, lo, hi in zip(center(b), cell[0]["box"][:2], cell[0]["box"][2:])
+                    for edge in (lo, hi)
+                )
             ):
+                conflicts.update(keys)
                 issues.append(dict(kind="ambiguous", boxes=[i], ids=keys))
-            else:
-                hits[keys[0]].append(i)
-    for k in sorted(lines.keys() - seen):
+    for k in sorted(lines.keys() - hits.keys()):
         issues.append(dict(kind="missing", boxes=[], ids=[k]))
     matched = {}
     for k, indices in hits.items():
         if len(indices) > 1:
             indices.sort(key=lambda i: -mapped[i][2])
-            split = all(mapped[i][0] >= mapped[j][2] for i, j in zip(indices, indices[1:]))
+            split = k not in conflicts and all(mapped[i][0] >= mapped[j][2] for i, j in zip(indices, indices[1:]))
             issues.append(dict(kind="split" if split else "duplicate", boxes=indices, ids=[k]))
             if not split:
                 continue
-        matched[k] = indices
+        if k not in conflicts:
+            matched[k] = indices
     return matched, issues
 
 
@@ -84,8 +97,17 @@ def recognition(lines, matched, texts):
     stats = Counter()
     failures = []
     for k, (_, _, text, _) in lines.items():
-        category = "symbol" if text in {"-", "–", "—", "−", "_", "ـ"} else "number" if text[-1].isdigit() else "prose"
+        category = (
+            "symbol"
+            if text in {"-", "–", "—", "−", "_", "ـ"}
+            else "number"
+            if re.fullmatch(r"\d+(?:[٫٬،.,]\d+)*", text)
+            else "prose"
+        )
         stats[category + "_printed"] += 1
+        if "٫" in text:
+            stats["decimal_printed"] += 1
+            stats["decimal_matched" if k in matched else "decimal_unmatched"] += 1
         if k not in matched:
             stats[category + "_unmatched"] += 1
             continue
@@ -101,7 +123,6 @@ def recognition(lines, matched, texts):
         if "٫" in value and "٫" not in text:
             stats["false_decimal"] += 1
         if "٫" in text:
-            stats["decimals"] += 1
             stats["decimal_exact"] += int(text == value)
             if "٫" not in value:
                 stats[
@@ -125,7 +146,17 @@ def placement(lines, matched, tokens, grid: Grid):
     if counts != expected_ids:
         raise ValueError(f"Line multiplicity changed: missing {expected_ids - counts}, extra {counts - expected_ids}")
     locations = {v: (r, c, i) for i, (v, r, c) in enumerate(occurrences)}
-    stats = Counter(printed=len(lines), eligible=0, correct=0, wrong_row=0, wrong_column=0)
+    stats = Counter(
+        printed=len(lines),
+        eligible=0,
+        correct=0,
+        wrong_row=0,
+        wrong_column=0,
+        ordered_cells=0,
+        correct_cell_order=0,
+        ordered_rows=0,
+        correct_rtl=0,
+    )
     failures = []
     by_cell = defaultdict(list)
     by_row = defaultdict(list)

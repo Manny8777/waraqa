@@ -50,3 +50,5 @@ def fetch(directory):
     snapshot_download(
         "ieasybooks-org/waraqa", revision=REVISION, local_dir=directory, allow_patterns=list(FILES.values())
     )
+    for key, name in FILES.items():
+        checked(directory / name, DIGESTS[key])

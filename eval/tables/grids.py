@@ -5,6 +5,7 @@ from __future__ import annotations
 import io
 import json
 import zipfile
+from bisect import bisect_left
 from collections import Counter
 from xml.etree import ElementTree
 
@@ -34,6 +35,13 @@ def starts(rows, spans) -> Grid:
     return result
 
 
+def visible(grid: Grid) -> Grid:
+    """Rows completely covered by spans have no visible separator on a PDF."""
+    rows = sorted({r for r, c, h, w in grid})
+    rank = {row: i for i, row in enumerate(rows)}
+    return {(rank[r], c, bisect_left(rows, r + h) - rank[r], w): text for (r, c, h, w), text in grid.items()}
+
+
 def dimensions(grid):
     return (max((r + h for r, c, h, w in grid), default=0), max((c + w for r, c, h, w in grid), default=0))
 
@@ -58,7 +66,8 @@ def _word_tables(content: bytes):
         root = ElementTree.fromstring(doc.read("word/document.xml"))
     ns = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
     for table in root.iter(ns + "tbl"):
-        if table.find(f"{ns}tblPr/{ns}bidiVisual") is None:
+        rtl = table.find(f"{ns}tblPr/{ns}bidiVisual")
+        if rtl is None or rtl.get(ns + "val") in ("0", "off", "false"):
             raise ValueError("Expected an RTL Word table")
         cells = {}
         active = {}

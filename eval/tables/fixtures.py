@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from hashlib import sha256
+from importlib.metadata import version
 from io import BytesIO
 from pathlib import Path
 
@@ -18,6 +19,8 @@ from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.pdfgen.canvas import Canvas
 
 from waraqa.book.source import DPI, MAX_SIDE
+
+from . import CASES
 
 W, H = A4
 SCALE = min(DPI / 72, MAX_SIDE / max(A4))
@@ -47,27 +50,10 @@ LAYOUTS = {
     "b": ("جدول المشتريات", PRICES, [120, 90, 110, 155], 38),
     "c": ("جدول المقررات وساعاتها", COURSES, [150, 210, 90], 56),
 }
-CASES = {
-    "a-upright": {},
-    "a-shifted": dict(baseline=28.5),
-    "a-extra-row": dict(baseline=30),
-    "a-negative": dict(angle=-3, baseline=28),
-    "a-positive": dict(angle=2.5, baseline=26),
-    "a-broken": dict(broken=True, baseline=28.5),
-    "a-punctuation": dict(controls=["١٬٢٣٤", "٥٢", "5.2", "٥،٢", "٥,٢"]),
-    "b-separate": dict(baseline=26),
-    "b-merged": dict(baseline=26, merge=True),
-    "b-shifted": dict(baseline=28, merge=True),
-    "b-marks": dict(baseline=26, controls=["–", "−", "_", "ـ"]),
-    "c-upright": {},
-    "c-tight": dict(leading=14),
-    "c-fragments": dict(fragments=True),
-    "c-covered": dict(covered=True),
-}
 
 
 def _shape(text):
-    return get_display(arabic_reshaper.reshape(text))
+    return get_display(arabic_reshaper.reshape(text), base_dir="R")
 
 
 def _footprints(drawings):
@@ -176,6 +162,9 @@ def generate(directory: Path, font: Path):
         source="synthetic",
         font_version=font_version,
         font_sha256=sha256(font.read_bytes()).hexdigest(),
+        generator_versions={
+            name: version(name) for name in ("reportlab", "arabic-reshaper", "python-bidi", "fonttools", "pypdfium2")
+        },
         cases=cases,
     )
     (directory / "truth.json").write_text(json.dumps(truth, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")

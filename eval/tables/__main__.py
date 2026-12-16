@@ -4,8 +4,6 @@ import argparse
 import json
 from pathlib import Path
 
-from .fixtures import generate
-from .pipeline import score
 from .resources import FONT_SHA, checked, fetch
 
 
@@ -26,9 +24,13 @@ def main():
         fetch(args.directory)
         return
     if args.action == "generate":
+        from .fixtures import generate
+
         checked(args.font, FONT_SHA)
         generate(args.directory, args.font)
         return
+    from .pipeline import score
+
     report = score(args.directory, args.models)
     args.out.write_text(json.dumps(report, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     print(json.dumps(report["totals"], indent=2))
