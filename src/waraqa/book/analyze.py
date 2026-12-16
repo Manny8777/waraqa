@@ -26,6 +26,7 @@ from .geometry import Box, area, contains_center, iou, line_height
 from .layout_detector import LayoutDetector, Region
 from .page import Asset, Line, Page, Source
 from .roles import Role
+from .table_structure import reconcile_cells
 from .tables import TableModel, grid_table, table_cells
 from .text_lines import TextLineDetector
 
@@ -529,6 +530,8 @@ def _assets(
                 if pixels is None:
                     pixels = np.asarray(gray)
                 cells = table_model.cells(pixels, asset.box)
+                active = [b for b, t in zip(line_boxes, line_texts) if t.strip()]
+                cells = reconcile_cells(cells, pixels, asset.box, active)
                 found = grid_table(cells, line_boxes, line_texts, gray=pixels, table_box=asset.box, table_id=file)
             if found is not None:
                 asset.cells = found.rows

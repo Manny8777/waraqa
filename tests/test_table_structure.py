@@ -1,0 +1,141 @@
+"""Differentiate printed spans from blank cells and broken dividers."""
+
+import io
+from types import SimpleNamespace
+from xml.etree import ElementTree
+from zipfile import ZipFile
+
+import numpy as np
+import pytest
+from PIL import Image
+
+from waraqa.book import export
+from waraqa.book.analyze import _assets
+from waraqa.book.layout_detector import Region
+from waraqa.book.page import Page
+from waraqa.book.render import BookRenderer
+from waraqa.book.table_structure import reconcile_cells
+from waraqa.book.tables import Cell
+
+
+def drawing(xs, ys):
+    image = np.full((ys[-1] + 20, xs[-1] + 20), 255, np.uint8)
+    for y in ys:
+        image[y - 1 : y + 2, xs[0] - 1 : xs[-1] + 2] = 0
+    for x in xs:
+        image[ys[0] - 1 : ys[-1] + 2, x - 1 : x + 2] = 0
+    return image
+
+
+def predictions(xs, ys):
+    return [
+        Cell((left, top, right, bottom), r, c)
+        for r, (top, bottom) in enumerate(zip(ys, ys[1:]))
+        for c, (left, right) in enumerate(zip(xs, xs[1:]))
+    ]
+
+
+XS = [20, 130, 210, 300, 420]
+YS = [20, 95, 160, 240]
+BOX = (20, 20, 420, 240)
+LABEL = (325, 178, 405, 216)
+
+
+def totals():
+    image = drawing(XS, YS)
+    image[162:239, 299:302] = 255
+    return image
+
+
+def test_totals_round_trip_as_a_span_in_rtl_exports():
+    predicted = predictions(XS, YS)
+    model = SimpleNamespace(cells=lambda gray, box: predicted)
+    assets, _ = _assets(
+        "sample",
+        Image.fromarray(totals()),
+        [Region("table", BOX, 0.99)],
+        [(140, 110, 190, 150), LABEL, (150, 175, 200, 209), (40, 169, 120, 223), (222, 183, 276, 218)],
+        ["٩", "المجموع", "-", "١٤٨٥٠", "  "],
+        table_model=model,
+    )
+    page = Page.from_dict(Page("sample", 450, 260, [], [], [], assets).to_dict())
+    assert len(predicted) == 12 and all(c.colspan == 1 for c in predicted)
+    assert page.assets[0].spans[-1] == [[1, 2], [1, 1], [1, 1]]
+    blocks = export.blocks(BookRenderer().render([page]))
+    table = next(b for b in blocks if b.kind == "table")
+    assert table.rows[-2][2] == "٩"
+    assert table.rows[-1] == ["المجموع", "-", "١٤٨٥٠"]
+    assert table.spans[-1][0] == (1, 2)
+    with ZipFile(io.BytesIO(export.docx_bytes(blocks, {}, "", "."))) as document:
+        doc = ElementTree.fromstring(document.read("word/document.xml"))
+    ns = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+    rows = doc.findall(f".//{ns}tr")
+    assert len(doc.findall(f".//{ns}gridCol")) == 4
+    assert rows[-2].findall(ns + "tc")[2].find(".//" + ns + "t").text == "٩"
+    first = rows[-1].find(ns + "tc")
+    assert first.find(".//" + ns + "gridSpan").get(ns + "val") == "2"
+    assert first.find(".//" + ns + "t").text == "المجموع"
+
+
+@pytest.mark.parametrize(("shade", "gap"), [(0, 0), (245, 0), (0, 3), (0, 72), (220, 26)])
+def test_an_empty_cell_with_any_remaining_divider_stays_separate(shade, gap):
+    image = totals()
+    image[162:239, 299:302] = shade
+    image[200 - gap // 2 : 200 + (gap + 1) // 2, 299:302] = 255
+    cells = predictions(XS, YS)
+    assert reconcile_cells(cells, image, BOX, [LABEL]) == cells
+
+
+def test_label_can_cross_missing_divider_but_separate_content_cannot():
+    image = totals()
+    cells = predictions(XS, YS)
+    image[190:201, 257:358] = 30
+    joined = reconcile_cells(cells, image, BOX, [(245, 180, 370, 212)])
+    assert [(c.row, c.col, c.colspan) for c in joined if c.colspan > 1] == [(2, 2, 2)]
+    assert reconcile_cells(cells, totals(), BOX, [LABEL, (230, 180, 270, 216)]) == cells
+    image[162:191, 300] = 240
+    assert reconcile_cells(cells, image, BOX, [(245, 160, 370, 212)]) == cells
+
+
+def test_preserve_model_spans_incomplete_grids_and_damaged_outer_frames():
+    image = totals()
+    cells = predictions(XS, YS)
+    for raw in [cells[1:], cells + [cells[0]], [Cell(cells[0].box, 0, 0, colspan=2), *cells[2:]]]:
+        assert reconcile_cells(raw, image, BOX, [LABEL]) == raw
+    image[70:75, 19:22] = 255
+    assert reconcile_cells(cells, image, BOX, [LABEL]) == cells
+
+
+def test_only_collapse_one_extra_model_row_with_clear_aligned_text():
+    cells = predictions(XS, [20, 55, 95, 160, 240])
+    image = drawing(XS, YS)
+    lines = [(x + 6, y + 12, x + 36, y + 40) for y in YS[:-1] for x in XS[:-1]]
+    fixed = reconcile_cells(cells, image, BOX, lines)
+    assert [(c.row, c.col) for c in fixed] == [(i, j) for i in range(3) for j in range(4)]
+    for conflicting in [lines[:-1], lines + [(30, 65, 60, 82)], [(30, 66, 60, 82), *lines[1:]]]:
+        assert reconcile_cells(cells, image, BOX, conflicting) == cells
+    image[57:59, 20:420] = 240
+    assert reconcile_cells(cells, image, BOX, lines) == cells
+
+
+def test_unruled_rows_cannot_collapse_into_one():
+    cells = predictions(XS, [20, 95, 240])
+    image = drawing(XS, [20, 240])
+    lines = [(x + 6, 35, x + 34, 70) for x in XS[:-1]]
+    assert reconcile_cells(cells, image, BOX, lines) == cells
+
+
+def test_two_missing_dividers_in_consecutive_rows_lack_a_junction():
+    image = totals()
+    image[97:159, 299:302] = 255
+    cells = predictions(XS, YS)
+    assert reconcile_cells(cells, image, BOX, [LABEL, (325, 110, 405, 138)]) == cells
+
+
+def test_a_detached_vertical_mark_is_not_evidence_of_a_crossing_label():
+    image = totals()
+    image[190:202, 300] = 0
+    image[192:199, 255:285] = 0
+    image[192:199, 315:341] = 0
+    cells = predictions(XS, YS)
+    assert reconcile_cells(cells, image, BOX, [(245, 180, 370, 212)]) == cells
