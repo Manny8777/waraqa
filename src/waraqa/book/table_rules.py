@@ -115,7 +115,12 @@ def _strokes(ink: np.ndarray, length: float) -> np.ndarray:
             # the entire window, even when there are several small breaks.
             flank = np.ones((1, 5), np.uint8)
             solid = cv2.morphologyEx(rows, cv2.MORPH_OPEN, flank, borderType=cv2.BORDER_CONSTANT, borderValue=0)
-            joined = cv2.morphologyEx(solid, cv2.MORPH_CLOSE, flank, borderType=cv2.BORDER_REPLICATE)
+            # Limit each break before scoring windows that may end inside it.
+            # Pad with paper so closing cannot extend into an image edge.
+            gap = np.ones((1, budget + 1), np.uint8)
+            padded = cv2.copyMakeBorder(solid, 0, 0, budget, budget, cv2.BORDER_CONSTANT, value=0)
+            grown = cv2.dilate(padded, gap, anchor=(0, 0))
+            joined = cv2.erode(grown, gap, anchor=(budget, 0))[:, budget:-budget]
             repaired = _runs(joined, kernel)
             density = cv2.boxFilter(
                 rows, cv2.CV_32F, (run, 1), anchor=(0, 0), normalize=False, borderType=cv2.BORDER_CONSTANT
@@ -221,6 +226,8 @@ def _aligned(gray: np.ndarray, box: Sequence[float]) -> tuple[np.ndarray, Box, _
     rotation = _Rotation((x + cx, y + cy), target, matrix[0, 0], matrix[0, 1])
     size = math.ceil(w) + 2 * PAD, math.ceil(h) + 2 * PAD
     canvas = cv2.warpAffine(crop, matrix, size, borderValue=int(np.percentile(crop, 90)))
+    if np.ptp(canvas) < MIN_CONTRAST:
+        return None
     mask = _ink(canvas)
     # A near-rectangular hull alone could be a paragraph or a clipped scan.
     for field, length in [(mask, w), (mask.T, h)]:

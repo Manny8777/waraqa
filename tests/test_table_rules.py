@@ -284,3 +284,21 @@ def test_one_nearby_outlier_is_outvoted_but_a_tie_rejects_the_row():
         page, box, cells, move = tilted_grid(-3, outliers=outliers)
         rows = place(page, cells=cells, line=move(1160, 137, 1230, 153), layout=box)
         assert rows[expected][0] == "x"
+
+
+@pytest.mark.parametrize("width,cut,gap", [(200, 137, 3), (200, 137, 4), (100, 78, 2)])
+def test_gap_at_end_of_run_cannot_be_partially_counted(width, cut, gap):
+    page = ruled_page([20, 20 + width], [20, 120, 220])
+    page[119:122, cut : cut + gap] = 255
+    layout = (20, 20, 20 + width, 220)
+    assert place(page, layout=layout) == [["", ""], ["x", ""]]
+
+
+def test_paper_next_to_the_page_edge_cannot_extend_a_partial_rule():
+    page = np.full((240, 338), 255, np.uint8)
+    for y in [20, 220]:
+        page[y - 1 : y + 2, 2:336] = 0
+    for x in [2, 336]:
+        page[20:221, x - 1 : x + 2] = 0
+    page[119:122, 2:201] = 0
+    assert place(page, layout=(2, 20, 336, 220)) == [["", ""], ["x", ""]]
