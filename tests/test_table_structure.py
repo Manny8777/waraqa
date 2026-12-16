@@ -139,12 +139,12 @@ def test_even_a_partial_divider_protects_an_empty_row(kind):
     assert reconcile_cells(cells, image, BOX, lines) == cells
 
 
-def test_a_faint_separator_can_run_through_the_text_boxes():
+def test_a_faint_partial_separator_can_run_through_a_single_text_box():
     cells = predictions(XS, [20, 55, 95, 160, 240])
     image = drawing(XS, YS)
     lines = [(x + 4, y + 12, end - 4, y + 42) for y in YS[:-1] for x, end in zip(XS, XS[1:])]
     assert len(reconcile_cells(cells, image, BOX, lines)) == 12
-    image[55, 20:420] = np.minimum(image[55, 20:420], 240)
+    image[55, 138:201] = 240
     assert printed_grid(image, BOX) is not None
     assert reconcile_cells(cells, image, BOX, lines) == cells
 

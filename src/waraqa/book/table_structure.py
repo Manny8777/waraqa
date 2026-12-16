@@ -159,11 +159,14 @@ def _clear_join(gray: np.ndarray, grid: PrintedGrid, cell: Opening, lines: Seque
     return _crossing_label((interior <= grid.threshold).astype(np.uint8), start, stop, trace)
 
 
-def _separator_outside_text(gray: np.ndarray, cell: Opening, line: Box) -> bool:
+def _has_separator(gray: np.ndarray, cell: Opening, line: Box) -> bool:
     # A dashed or washed-out separator may only survive in one cell.
     x, y, right, bottom = cell.box
     pixels = gray[y:bottom, x:right]
     dark = pixels < np.percentile(pixels, 90) - 6
+    # A long stroke is suspicious even inside a generous line box.
+    if np.any(dark[1:-1].mean(axis=1) > 0.6):
+        return True
     left = max(0, math.floor(line[0]) - x)
     top = max(0, math.floor(line[1]) - y)
     dark[top : math.ceil(line[3]) - y, left : math.ceil(line[2]) - x] = False
@@ -177,8 +180,6 @@ def _one_band_per_row(gray: np.ndarray, grid: PrintedGrid, lines: Sequence[Box])
         return False
     by_y = sorted(lines, key=lambda b: center(b)[1])
     for i, row in enumerate(grid.rows):
-        left, top, _, bottom = row[0].box
-        right = row[-1].box[2]
         n = len(grid.columns)
         if len(row) != n:
             return False
@@ -188,12 +189,7 @@ def _one_band_per_row(gray: np.ndarray, grid: PrintedGrid, lines: Sequence[Box])
         overlap = min(b[3] for b in occupied) - max(b[1] for b in occupied)
         if overlap < 0.25 * min(b[3] - b[1] for b in occupied):
             return False
-        if any(_separator_outside_text(gray, c, b) for c, b in zip(row, occupied)):
-            return False
-        # A continuous rule may run through the text boxes themselves.
-        band = gray[top:bottom, left:right]
-        paper = np.percentile(band, 90)
-        if np.any((band[1:-1] < paper - 6).mean(axis=1) > 0.6):
+        if any(_has_separator(gray, c, b) for c, b in zip(row, occupied)):
             return False
     return True
 
