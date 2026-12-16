@@ -143,7 +143,14 @@ def _candidate(crop: np.ndarray) -> _Candidate | None:
         return None
     index = marks[0]
     left, top, right, bottom = parts[index]
-    density = float(mask[top:bottom, left:right].mean())
+    mark = mask[top:bottom, left:right]
+    # A letter between digits can have the same bounds as the separator.
+    # Abstain if the widest stroke is only in the flaring lower curve.
+    widths = mark.sum(axis=1)
+    mid = len(widths) // 2
+    if widths[:mid].max() < widths[mid:].max():
+        return None
+    density = float(mark.mean())
     return _Candidate(gray[y0:y1, x0:x1], len(parts), index, density, round(paper))
 
 

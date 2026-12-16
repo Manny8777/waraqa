@@ -237,3 +237,14 @@ def test_roll_back_a_retry_that_would_reclassify_the_page_as_a_picture():
     assert found.texts == found.visuals == [original] * len(boxes)
     page = build_page("p", image, found, SimpleNamespace(pairs=lambda *args: [])).page
     assert [asset.label for asset in page.assets] == ["table"]
+
+
+def test_a_flared_letter_between_digits_is_not_decimal_evidence():
+    image = token()
+    # Matching OCR probes alone cannot distinguish the curved letter
+    # from a separator. Its lower stroke fans out instead of tapering.
+    probes = [read("١٫٤")] * 3
+    assert retry("٤ر١", probes, image).text == "١٫٤"
+    image[42, 39:46] = 14
+    decision = next(decisions(Reader(probes), [image], [read("٤ر١")]))
+    assert decision.reason == "shape" and decision.reading is None
