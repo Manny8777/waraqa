@@ -458,6 +458,26 @@ def test_two_short_patterns_cannot_establish_a_separator():
     assert not keeps_blank_row(xs, image)
 
 
+@pytest.mark.parametrize("left, keep", [(20, False), (18, True)])
+def test_a_pair_needs_three_whole_dots_in_the_neighboring_opening(left, keep):
+    xs = [left, 60, 90, 420]
+    image = drawing(xs, YS)
+    # Moving the frame clips the first dot to a one-pixel edge speck.
+    for x in (22, 36, 50, 64, 78):
+        image[54:57, x : x + 2] = 232
+    assert keeps_blank_row(xs, image) is keep
+
+
+def test_a_clipped_speck_of_a_different_height_cannot_change_the_pitch():
+    xs = [20, 66, 420]
+    image = drawing(xs, YS)
+    for x in np.arange(72, 418, 18.5):
+        image[55, int(x)] = 232
+    # Two irregular edge fragments surround a one-pixel-high dot.
+    image[54, 23] = image[53:55, 24:26] = image[55, 44:46] = image[55:57, 63] = 232
+    assert not keeps_blank_row(xs, image)
+
+
 def test_a_train_cannot_corroborate_dots_across_an_empty_column():
     xs = [20, 50, 150, 420]
     image = drawing(xs, YS)

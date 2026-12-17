@@ -203,7 +203,7 @@ def _measure_dots(dots: list[_Dot], width: int) -> tuple[list[float], int]:
     for i, sign in ((0, -1), (-1, 1)):
         dot = dots[i]
         shift = (typical - dot.width) / 2
-        if dot.clipped(width) and 0 < shift <= PITCH_TOLERANCE and abs(dot.height - height) <= 1:
+        if dot.clipped(width) and 0 < shift <= PITCH_TOLERANCE and dot.height == height:
             centers[i] += sign * shift
     return centers, typical
 
@@ -280,11 +280,13 @@ def _continues(train: _Dots, neighbor: _Dots, row: int, pitch: float) -> bool:
     if len(short) not in (1, 2):
         return False
 
-    # Edge clipping moves centers toward the interior. Only whole dots in
-    # the verified run can establish the spacing in the next opening.
+    # Require two intervals between whole dots. A clipped edge speck
+    # cannot turn one pair into evidence for a second pair.
     dots = train.lines[row, pitch]
     span = train.labels.shape[1]
     whole = [d for d in dots if not d.clipped(span)]
+    if len(whole) < 3:
+        return False
     centers = np.array([d.center for d in whole])
     steps = np.diff(centers)
     direct = np.abs(steps - pitch) <= PITCH_TOLERANCE
