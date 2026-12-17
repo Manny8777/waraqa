@@ -193,17 +193,19 @@ class _Dots:
 
 def _measure_dots(dots: list[_Dot], width: int) -> tuple[list[float], int]:
     centers = [d.center for d in dots]
-    # An edge can clip a dot horizontally, never vertically. Estimate the
-    # lost width once per run, without letting a single wide dot set it.
-    typical = median_low([d.width for d in dots])
     if not (dots[0].clipped(width) or dots[-1].clipped(width)):
-        return centers, typical
+        return centers, median_low([d.width for d in dots])
+
+    # Clipping affects width only. Use the interior dots as a reference,
+    # but never move a measured center beyond the spacing tolerance.
+    typical = median_low([d.width for d in dots[1:-1]])
     height = median_low([d.height for d in dots[1:-1]])
     for i, sign in ((0, -1), (-1, 1)):
         dot = dots[i]
-        if dot.clipped(width) and dot.width < typical and abs(dot.height - height) <= 1:
-            centers[i] += sign * (typical - dot.width) / 2
-    return centers, median_low([d.width for d in dots[1:-1]])
+        shift = (typical - dot.width) / 2
+        if dot.clipped(width) and 0 < shift <= PITCH_TOLERANCE and abs(dot.height - height) <= 1:
+            centers[i] += sign * shift
+    return centers, typical
 
 
 def _dotted_lines(dark: np.ndarray, left: int) -> _Dots:
