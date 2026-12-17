@@ -48,3 +48,21 @@ A UTF-8 reference file can replace the cache for a single-page fixture or copied
 MuPDF can reverse Arabic-Indic numbers, mirror brackets or move a final mark to the start of the first line in a text object. PDFium can place a final mark after punctuation. In any reader, a line ending in a mark can gain one trailing space. PDFKit requires macOS and is outside this four-reader comparison.
 
 Rotated pages and lines containing Latin letters, ASCII or Persian digits, or explicit formatting characters such as ZWNJ and RLM retain the fixed-width layout. The same fallback applies to runs of three or more spaces, repeated spaces against a hyphen, and marks that would overlap by half the font size or more. The font size depends on the median line height on the page.
+
+## Portable reader check
+
+Generate the same synthetic page with each writer, using a separate empty destination path for each output. This uses Pillow with libraqm and an Arabic font. No scan or OCR model is needed. From the repository root, install the pinned PDF.js dependency above and run the following with Node, Poppler and the Python development dependencies available.
+
+```sh
+python -m eval.pdf.fixture /tmp/reader-check /path/to/Amiri-Regular.ttf --check
+```
+
+The check requires all four readers to keep the marked words together and requires MuPDF and PDF.js to return the page 41 quotation literally. Omit `--check` to generate the files without running the readers. To compare versions, run this checkout’s `fixture.py` by absolute path under each installed Waraqa environment, with no other Waraqa checkout on `PYTHONPATH`. Use the same font in both runs.
+
+On Windows, open each generated `searchable.pdf` in the same version of Foxit or Acrobat. Use Select Text, Ctrl+A and Ctrl+C, then save each unedited result as UTF-8. Record the reader version. Run the following command with the two captured files.
+
+```sh
+python eval/pdf/compare.py --copied /tmp/reader-check/expected.txt before.txt after.txt
+```
+
+Check the last mark on each line, both number lists and the two quoted lines in the raw copy. Separately try Find for `قَالَ عَبْدُ` and `قال عبد` and record the search options and whether the highlight covers the intended words. Clipboard scores cannot establish native Find behavior.
