@@ -366,10 +366,9 @@ def _join(ids: list[int], boxes: Sequence[Sequence[float]], texts: Sequence[str]
 
 @dataclass(frozen=True)
 class TableMark:
-    """A recovered line with its table, verified peers and bordering dividers."""
+    """A recovered line with its verified peers and bordering dividers."""
 
     box: Box
-    table: Box
     peers: tuple[int, ...]
     dividers: tuple[float, ...]
 
@@ -428,7 +427,7 @@ def _mark_row(
     index: int, peers: tuple[int, ...], rows: list[list[int]], columns: list[int], ys: Sequence[float]
 ) -> int:
     # A printed band can contain multiple fallback rows. Favor a free slot
-    # with the most supporting peers, then the nearest of those baselines.
+    # with the most supporting peers, then the closest median center.
     candidates = []
     for r, row in enumerate(rows):
         centers = [ys[j] for j in row if j in peers]

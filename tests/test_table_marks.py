@@ -336,6 +336,21 @@ def test_outer_marks_and_a_detected_dash_keep_distinct_columns():
     assert marked_page(image, boxes, ["١", "—", "٢"]) == [["-", "٢", "", "١", "-"], ["", "", "—", "", ""]]
 
 
+@pytest.mark.parametrize("detected", [["-"], ["–"], ["—", "–"]])
+def test_detected_dashes_occupy_their_cells_without_blocking_missing_neighbors(detected):
+    image = five_columns()
+    for x in (60, 460):
+        image[47:76, x : x + 4] = 12
+    for x in (158, 258, 358):
+        image[60:62, x : x + 24] = 10
+    boxes = [(38, 36, 100, 88), (438, 36, 500, 88)]
+    hits = [(x, 51, x + 24, 71) for x in (158, 258)[: len(detected)]]
+    rows = marked_page(image, boxes + hits, ["٩", "٨", *detected])
+    assert rows == [["٨", *(["-"] * (3 - len(detected))), *reversed(detected), "٩"]]
+    # A detected dash cannot replace a missing numeric peer.
+    assert marked_page(image, boxes[:1] + hits, ["٩", *detected]) == [[*reversed(detected), "٩"]]
+
+
 @pytest.mark.parametrize("left_centers,expected_row", [([39, 49], 0), ([39], 1)])
 def test_mark_uses_peer_support_then_proximity_without_merging_existing_rows(left_centers, expected_row):
     image = five_columns()
@@ -343,11 +358,64 @@ def test_mark_uses_peer_support_then_proximity_without_merging_existing_rows(lef
     for x, cy in [*zip((60, 160), left_centers), (460, 78)]:
         image[47:76, x : x + 4] = 12
         boxes.append((x - 18, cy - 26, x + 38, cy + 26))
-    image[60:62, 258:282] = 10
+    # The single peer at 78 is closer, even when two peers support the other row.
+    image[61:63, 258:282] = 10
     rows = marked_page(image, boxes, ["٩"] * len(boxes))
     assert len(rows) == 2
     assert rows[0].count("٩") == len(left_centers) and rows[1].count("٩") == 1
     assert rows[expected_row][1] == "-" and rows[1 - expected_row][1] == ""
+
+
+def test_peer_indices_are_local_to_the_table_after_body_lines():
+    image = np.pad(five_columns(), ((0, 80), (0, 0)), constant_values=221)
+    image[240:256, 80:311] = image[270:286, 80:311] = 5
+    boxes = [(70, 235, 330, 262), (70, 265, 330, 292)]
+    for x in (60, 460):
+        image[47:76, x : x + 4] = 12
+        boxes.append((x - 22, 36, x + 40, 88))
+    for x in (158, 258, 358):
+        image[60:62, x : x + 24] = 10
+    for x in range(60, 500, 100):
+        image[127:156, x : x + 4] = 12
+        boxes.append((x - 22, 116, x + 40, 168))
+    rows = marked_page(image, boxes, ["هذا نص عربي", "سطر آخر", *"٩٨١٢٣٤٥"])
+    assert rows == [["٨", "-", "-", "-", "٩"], list("٥٤٣٢١")]
+
+
+def test_mark_prefers_a_free_slot_when_a_peer_shares_a_row_with_another_value():
+    image = five_columns()
+    for x in (60, 460):
+        image[47:76, x : x + 4] = 12
+    image[60:62, 258:282] = 10
+    image[107:129, 260:264] = 12
+    boxes = [(42, 13, 98, 65), (442, 52, 498, 104), (242, 84, 298, 136)]
+    assert marked_page(image, boxes, list("١٢٣")) == [["", "-", "١"], ["٢", "٣", ""]]
+
+
+@pytest.mark.parametrize("gap", [30, 39])
+def test_mark_does_not_regroup_padded_peers_either_side_of_the_gap_threshold(gap):
+    from waraqa.book.tables import table_cells
+
+    image = five_columns()
+    for x in (60, 260):
+        image[47:76, x : x + 4] = 12
+    image[60:62, 158:182] = 10
+    boxes = [(42, 36, 156, 88), (156 + gap, 36, 298, 88)]
+    texts = ["١", "٢"]
+    original = table_cells(boxes, texts)
+    rows = marked_page(image, boxes, texts)
+    assert [sorted(v for v in row if v in texts) for row in rows] == [sorted(row) for row in original]
+    assert sum(row.count("-") for row in rows) == 1
+
+
+def test_unused_opening_between_two_marks_adds_no_fallback_column():
+    image = five_columns()
+    for x in (60, 460):
+        image[47:76, x : x + 4] = 12
+    for x in (158, 358):
+        image[60:62, x : x + 24] = 10
+    boxes = [(42, 36, 98, 88), (442, 36, 498, 88)]
+    assert marked_page(image, boxes, list("١٢")) == [["٢", "-", "-", "١"]]
 
 
 def test_merged_mark_opening_cannot_erase_active_columns_in_the_next_row():
