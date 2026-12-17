@@ -201,8 +201,14 @@ def _dotted_lines(dark: np.ndarray) -> set[tuple[int, float]]:
             continue
         row = median_low(mids)
         limit = 3 * pitch + PITCH_TOLERANCE
-        if max(steps) <= limit or np.diff(np.flatnonzero(dark[row])).max(initial=0) <= limit:
-            found.add((row, pitch))
+        gaps = steps[steps > limit]
+        if gaps.size:
+            # Across a label, the dots must resume on the same pitch.
+            if np.any(np.abs(gaps - np.rint(gaps / pitch) * pitch) > PITCH_TOLERANCE):
+                continue
+            if np.diff(np.flatnonzero(dark[row])).max(initial=0) > limit:
+                continue
+        found.add((row, pitch))
     return found
 
 

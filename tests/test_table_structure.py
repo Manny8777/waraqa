@@ -343,6 +343,18 @@ def test_repeated_text_and_ink_in_one_opening_do_not_prove_a_divider(control):
     assert len(reconcile_cells(cells, image, BOX, lines)) == 12
 
 
+def test_compression_specks_on_repeated_labels_do_not_bridge_an_off_pitch_gap():
+    xs = [20, 170, 320]
+    image = drawing(xs, YS)
+    cells = predictions(xs, [20, 55, 95, 160, 240])
+    lines = [(x + 3, y, x + 147, y + 35) for y in (45, 110, 183) for x in xs[:-1]]
+    # JPEG ringing around two copies of 1,240 gave gaps of 75, 21 and 21 pixels.
+    for x in xs[:-1]:
+        image[51:71, x + 34 : x + 85 : 20] = 0
+        image[55, [x + 14, x + 89, x + 110, x + 131]] = 240
+    assert len(reconcile_cells(cells, image, (20, 20, 320, 240), lines)) == 6
+
+
 def test_aligned_trailing_zeros_do_not_preserve_a_surplus_row():
     xs = [20, 105, 190]
     image = drawing(xs, YS)
