@@ -173,7 +173,8 @@ def _dotted_lines(dark: np.ndarray) -> set[tuple[int, float]]:
     # Short runs across a scanline can be the stems of an entire line of text.
     # Measure isolated dots before the text detector's padding hides them.
     bands = defaultdict(list)
-    for x, y, w, h, _ in cv2.connectedComponentsWithStats(dark.astype(np.uint8))[2][1:]:
+    _, labels, stats, _ = cv2.connectedComponentsWithStats(dark.astype(np.uint8))
+    for x, y, w, h, _ in stats[1:]:
         if h > max(4, height // 18) or w > max(6, height // 12) or h > max(3, 2 * w):
             continue
         mid = int(y + (h - 1) // 2)
@@ -191,15 +192,21 @@ def _dotted_lines(dark: np.ndarray) -> set[tuple[int, float]]:
         pitch = median_low(steps)
         if pitch > max(16, height / 3) or 2 * median_low(widths) >= pitch:
             continue
-        # A short group of zeros after a digit can have the same spacing.
-        if max(centers[0], width - centers[-1]) > 1.5 * pitch + PITCH_TOLERANCE:
-            continue
+        row = median_low(mids)
+        # Dots by the divider can touch the top or bottom of a label.
+        # A stem before a run of Arabic-Indic zeros extends both ways.
+        margin = 1.5 * pitch + PITCH_TOLERANCE
+        if max(centers[0], width - centers[-1]) > margin:
+            top = stats[labels[row], cv2.CC_STAT_TOP]
+            bottom = top + stats[labels[row], cv2.CC_STAT_HEIGHT] - 1
+            ends = np.flatnonzero(dark[row] & ((top >= row - 1) | (bottom <= row + 1)))
+            if not ends.size or max(ends[0], width - 1 - ends[-1]) > margin:
+                continue
         # A touching label can absorb several dots into one component.
         # Verify the pitch on isolated dots and the gaps on the ink itself.
         direct = np.abs(steps - pitch) <= PITCH_TOLERANCE
         if np.count_nonzero(direct) * 2 <= len(steps) or 2 * len(steps) * pitch < span:
             continue
-        row = median_low(mids)
         limit = 3 * pitch + PITCH_TOLERANCE
         gaps = steps[steps > limit]
         if gaps.size:

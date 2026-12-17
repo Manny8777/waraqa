@@ -343,6 +343,23 @@ def test_repeated_text_and_ink_in_one_opening_do_not_prove_a_divider(control):
     assert len(reconcile_cells(cells, image, BOX, lines)) == 12
 
 
+@pytest.mark.parametrize("right", [True, False])
+@pytest.mark.parametrize("top", [43, 56])
+def test_edge_aligned_labels_can_touch_the_last_dots_of_a_rule(right, top):
+    xs = [20, 170, 320]
+    image = drawing(xs, YS)
+    box = (20, 20, 320, 240)
+    cells = predictions(xs, [20, 55, 95, 160, 240])
+    lines = [(x + 3, y, x + 147, y + 35) for y in (40, 110, 183) for x in xs[:-1]]
+    for x in xs[:-1]:
+        left = x + (115 if right else 5)
+        image[top : top + 12, left : left + 30] = 0
+    assert len(reconcile_cells(cells, image, box, lines)) == 6
+    image[55, 24:320:6] = 0
+    assert printed_grid(image, box) is not None
+    assert reconcile_cells(cells, image, box, lines) == cells
+
+
 def test_compression_specks_on_repeated_labels_do_not_bridge_an_off_pitch_gap():
     xs = [20, 170, 320]
     image = drawing(xs, YS)
