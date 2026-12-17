@@ -356,6 +356,23 @@ def test_a_mark_without_peers_prefers_a_free_slot_then_the_closer_in_band_row(oc
     assert rows == ([["-", "—"], ["١", "–"]] if occupied else [["", "—"], ["-", "–"]])
 
 
+def test_without_peers_a_nearer_row_wins_even_when_it_has_fewer_detections():
+    from waraqa.book.tables import TableMark, table_cells
+
+    boxes = [(20, 22, 40, 38), (120, 22, 140, 38), (120, 44, 140, 60), (75, 47, 85, 53)]
+    marks = {3: TableMark(boxes[3], (), (50, 100), (22, 59))}
+    assert table_cells(boxes, ["١", "٢", "٣", "-"], marks=marks) == [["٢", "", "١"], ["٣", "-", ""]]
+
+
+@pytest.mark.parametrize("center", [22, 59])
+def test_a_detection_centered_on_either_band_edge_can_anchor_a_mark(center):
+    from waraqa.book.tables import TableMark, table_cells
+
+    boxes = [(20, center - 7, 40, center + 7), (75, 40, 85, 46)]
+    marks = {1: TableMark(boxes[1], (), (50, 100), (22, 59))}
+    assert table_cells(boxes, ["١", "-"], marks=marks) == [["-", "١"]]
+
+
 def test_separate_bands_surround_a_populated_row_without_changing_its_values():
     from waraqa.book.tables import TableMark, table_cells
 
