@@ -29,7 +29,19 @@ npm install --prefix eval/pdf --no-save --no-package-lock pdfjs-dist@6.5.438
 python eval/pdf/compare.py /path/to/cache /path/to/cache/searchable.pdf candidate.pdf
 ```
 
-The counts compare multisets on each page, including repeats. Words and consecutive six-word passages use NFC, ignore Unicode format characters and collapse whitespace. They keep punctuation and vowel marks. Arabic-Indic digit sequences use the raw text and retain digit order within each sequence. A loss is a previously matched occurrence that no longer matches. The reporter's 25 queries were unavailable, so these passage counts cover all windows in the cached lines. Inspect raw text, line breaks, selection rectangles and literal searches separately. The regression tests exercise the reported quotation and line endings with synthetic pages.
+## Reading the results
+
+Each PDF page is compared with the same OCR page. Words and consecutive six-word passages use NFC, ignore Unicode format characters and collapse whitespace. The counts include repeats. A loss means a previously matched occurrence disappeared, even if other occurrences were gained. Marked words require exact Arabic diacritics. The separate score without marks removes Waraqa’s Arabic diacritics from both texts. The reporter’s 25 queries were unavailable, so the passage counts cover every six-word window on each page. These counts measure extraction. Check literal Find results and selection rectangles separately.
+
+The number scores use runs of Arabic-Indic digits (`٠` through `٩`) in the raw text. The original count ignores the order of whole runs. The ordered count is the length of the longest common subsequence. Reversing four distinct numbers scores four unordered matches and one ordered match. Exact order requires the entire list to match on each numbered reference page. Extra numbers include repeats beyond the reference count and numbers on unnumbered pages.
+
+For readers that copy a whole book without page breaks, save both clipboard results as UTF-8 text. The following command treats each book as one document, so passages can cross page boundaries and exact number order is scored once.
+
+```sh
+python eval/pdf/compare.py --copied /path/to/cache before.txt after.txt
+```
+
+A UTF-8 reference file can replace the cache for a single-page fixture or copied text. Compare like-for-like selections in the same reader and retain the original whitespace.
 
 ## Limits
 
