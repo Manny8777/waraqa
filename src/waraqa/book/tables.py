@@ -12,12 +12,13 @@ from bisect import bisect_left, bisect_right
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from statistics import median
 
 import cv2
 import numpy as np
 
 from .._onnx import session
-from .geometry import area, center, intersection_area
+from .geometry import Box, area, center, intersection_area
 from .table_rules import Rules, detect_rules, table_crop
 
 log = logging.getLogger(__name__)
@@ -363,31 +364,104 @@ def _join(ids: list[int], boxes: Sequence[Sequence[float]], texts: Sequence[str]
     return " ".join(texts[i] for group in sorted(groups, key=reading_order) for i in sorted(group, key=rtl)).strip()
 
 
-def table_cells(boxes: Sequence[Sequence[float]], texts: Sequence[str]) -> list[list[str]]:
+@dataclass(frozen=True)
+class TableMark:
+    """A recovered line with its verified peers, bordering dividers and printed row."""
+
+    box: Box
+    peers: tuple[int, ...]
+    dividers: tuple[float, ...]
+    band: tuple[float, float] | None = None  # Printed opening in page coordinates.
+
+
+def table_cells(
+    boxes: Sequence[Sequence[float]], texts: Sequence[str], *, marks: dict[int, TableMark] | None = None
+) -> list[list[str]]:
     if not boxes:
         return []
-    hm = float(np.median([b[3] - b[1] for b in boxes]))
-    edges = _column_edges(boxes, hm)
-    n_cols = len(edges) - 1
-    rows: list[dict] = []
-    for i in sorted(range(len(boxes)), key=lambda i: (boxes[i][1] + boxes[i][3]) / 2):
-        cy = (boxes[i][1] + boxes[i][3]) / 2
-        col = _column(boxes[i], edges)
-        if rows and cy - rows[-1]["cy"] < 0.7 * hm and all(_column(boxes[j], edges) != col for j in rows[-1]["ids"]):
-            rows[-1]["ids"].append(i)
+    # A retry's box is sized for the reader. It cannot establish line height,
+    # a column gap or the first line of a new row.
+    marks = marks or {}
+    original = [i for i in range(len(boxes)) if i not in marks]
+    if not original and any(mark.band is None for mark in marks.values()):
+        return table_cells(boxes, texts)
+    hm = float(np.median([boxes[i][3] - boxes[i][1] for i in original])) if original else 0.0
+    cuts = _column_cuts([boxes[i] for i in original], hm) if original else []
+    xs, ys = zip(*(center(box) for box in boxes))
+    columns = [bisect_left(cuts, x) for x in xs]
+    rows: list[list[int]] = []
+    for i in sorted(original, key=ys.__getitem__):
+        if rows and ys[i] - ys[rows[-1][0]] < 0.7 * hm and all(columns[j] != columns[i] for j in rows[-1]):
+            rows[-1].append(i)
         else:
-            rows.append({"cy": cy, "ids": [i]})
+            rows.append([i])
+
+    if marks:
+        columns = _marked_columns(xs, cuts, marks)
+        rows = _attach_marks(marks, rows, columns, ys)
+
+    n_cols = max(columns) + 1
     out = []
     for row in rows:
         cells = [""] * n_cols
-        for i in sorted(row["ids"], key=lambda i: boxes[i][1]):
-            c = _column(boxes[i], edges)
+        for i in sorted(row, key=lambda i: boxes[i][1]):
+            c = columns[i]
             cells[c] = f"{cells[c]} {texts[i]}".strip()
         out.append(cells[::-1])
     return out
 
 
-def _column_edges(boxes, hm: float) -> list[float]:
+def _marked_columns(xs: Sequence[float], cuts: list[float], marks: dict[int, TableMark]) -> list[int]:
+    # Detector padding can overlap a rule. Replace a whitespace cut whenever
+    # a printed divider separates the very same original line centers.
+    original = sorted(x for i, x in enumerate(xs) if i not in marks)
+    dividers = {x for mark in marks.values() for x in mark.dividers}
+    partitions = {bisect_right(original, x) for x in dividers}
+    cuts = sorted(dividers | {x for x in cuts if bisect_right(original, x) not in partitions})
+    slots = [bisect_left(cuts, x) for x in xs]
+    occupied = {slot: col for col, slot in enumerate(sorted(set(slots)))}
+    return [occupied[slot] for slot in slots]
+
+
+def _attach_marks(
+    marks: dict[int, TableMark], rows: list[list[int]], columns: list[int], ys: Sequence[float]
+) -> list[list[int]]:
+    # Only original detections can support a row. Earlier attachments
+    # occupy a column but cannot move the row center for the next mark.
+    placed = [row.copy() for row in rows]
+    separate: dict[tuple[float, float], list[int]] = {}
+    for i, mark in marks.items():
+        candidates = []
+        for r, row in enumerate(rows):
+            if mark.peers:
+                centers = [ys[j] for j in row if j in mark.peers]
+            elif mark.band is not None:
+                # An inset asset can exclude every peer in the printed row.
+                top, bottom = mark.band
+                centers = [ys[j] for j in row if top <= ys[j] <= bottom]
+            else:
+                continue
+            if centers:
+                taken = any(columns[j] == columns[i] for j in placed[r])
+                support = len(centers) if mark.peers else 0
+                candidates.append((taken, -support, abs(ys[i] - median(centers)), r))
+        if candidates:
+            placed[min(candidates)[-1]].append(i)
+        elif mark.band is not None:
+            separate.setdefault(mark.band, []).append(i)
+        else:
+            # Older callers can supply marks without a printed interval.
+            min(placed, key=lambda row: abs(ys[i] - ys[row[0]])).append(i)
+
+    if not separate:
+        return placed
+    # Interleave mark-only bands without reordering original row groups.
+    ordered = [(median(ys[j] for j in row), placed[r]) for r, row in enumerate(rows)]
+    ordered.extend(((top + bottom) / 2, row) for (top, bottom), row in separate.items())
+    return [row for _, row in sorted(ordered, key=lambda pair: pair[0])]
+
+
+def _column_cuts(boxes, hm: float) -> list[float]:
     x0 = min(b[0] for b in boxes)
     x1 = max(b[2] for b in boxes)
     cover = np.zeros(int(x1 - x0) + 2, int)
@@ -401,10 +475,4 @@ def _column_edges(boxes, hm: float) -> list[float]:
         if run > 0.6 * hm:
             cuts.append(x0 + x - run / 2)
         run = 0
-    return [x0 - 1, *cuts, x1 + 1]
-
-
-def _column(box, edges: list[float]) -> int:
-    cx = (box[0] + box[2]) / 2
-    k = next((k for k in range(len(edges) - 1) if edges[k] <= cx <= edges[k + 1]), 0)
-    return max(0, min(len(edges) - 2, k))
+    return cuts
