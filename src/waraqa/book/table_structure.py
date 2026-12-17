@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import math
 from collections import defaultdict
-from collections.abc import Sequence
+from collections.abc import Iterable, Iterator, Sequence
 from dataclasses import dataclass
 from statistics import median_low
+from typing import NamedTuple
 
 import cv2
 import numpy as np
@@ -167,32 +168,70 @@ def _clear_join(gray: np.ndarray, grid: PrintedGrid, cell: Opening, lines: Seque
     return _crossing_label((interior <= grid.threshold).astype(np.uint8), start, stop, trace)
 
 
-def _dotted_lines(dark: np.ndarray) -> set[tuple[int, float]]:
-    """Possible (scanline, pitch) pairs for a sparse rule across one opening."""
+class _Dot(NamedTuple):
+    center: float
+    width: int
+    mid: int
+    height: int
+    label: int
+
+    def clipped(self, width: int) -> bool:
+        return min(self.center, width - self.center) == self.width / 2
+
+
+@dataclass
+class _Dots:
+    left: int
+    labels: np.ndarray
+    bands: dict[int, list[_Dot]]
+    lines: dict[tuple[int, float], list[_Dot]]
+
+
+def _dot_runs(bands: Iterable[list[_Dot]], width: int) -> Iterator[tuple[list[_Dot], list[float]]]:
+    for dots in bands:
+        if len(dots) < 3:
+            continue
+        dots.sort()
+        centers = [d.center for d in dots]
+        yield dots, centers
+
+        # Trimming can leave just one pixel of an end dot. Also test the
+        # spacing inferred from the whole dots, using the same full run.
+        if dots[0].clipped(width) or dots[-1].clipped(width):
+            typical = median_low([d.width for d in dots[1:-1]])
+            adjusted = centers.copy()
+            for i, sign in ((0, -1), (-1, 1)):
+                dot = dots[i]
+                if dot.clipped(width) and dot.width < typical:
+                    adjusted[i] += sign * (typical - dot.width) / 2
+            if adjusted != centers:
+                yield dots, adjusted
+
+
+def _dotted_lines(dark: np.ndarray, left: int) -> _Dots:
+    """Keep isolated dots and verified (scanline, pitch) pairs for one opening."""
     height, width = dark.shape
     # Short runs across a scanline can be the stems of an entire line of text.
     # Measure isolated dots before the text detector's padding hides them.
     bands = defaultdict(list)
     _, labels, stats, _ = cv2.connectedComponentsWithStats(dark.astype(np.uint8))
-    for x, y, w, h, _ in stats[1:]:
+    for label, (x, y, w, h, _) in enumerate(stats[1:], 1):
         if h > max(4, height // 18) or w > max(6, height // 12) or h > max(3, 2 * w):
             continue
         mid = int(y + (h - 1) // 2)
+        dot = _Dot(float(x + w / 2), int(w), mid, int(h), label)
         for row in range(mid - 1, mid + 2):
-            bands[row].append((x + w / 2, w, mid))
-    found = set()
-    for dots in bands.values():
-        if len(dots) < 3:
-            continue
-        centers, widths, mids = zip(*sorted(dots))
+            bands[row].append(dot)
+    found = {}
+    for dots, centers in _dot_runs(bands.values(), width):
         span = centers[-1] - centers[0]
         if span < width / 2:
             continue
         steps = np.diff(centers)
         pitch = median_low(steps)
-        if pitch > max(16, height / 3) or 2 * median_low(widths) >= pitch:
+        if pitch > max(16, height / 3) or 2 * median_low([d.width for d in dots]) >= pitch:
             continue
-        row = median_low(mids)
+        row = median_low([d.mid for d in dots])
         # Dots by the divider can touch the top or bottom of a label.
         # A stem before a run of Arabic-Indic zeros extends both ways.
         margin = 1.5 * pitch + PITCH_TOLERANCE
@@ -218,12 +257,86 @@ def _dotted_lines(dark: np.ndarray) -> set[tuple[int, float]]:
             support = np.union1d(centers, ink.clip(centers[0], centers[-1]))
             if np.diff(support).max() > limit:
                 continue
-        found.add((row, pitch))
-    return found
+        found[row, pitch] = dots
+    return _Dots(left, labels, bands, found)
+
+
+def _narrow_support(train: _Dots, neighbor: _Dots) -> bool:
+    """A short pattern needs an independently verified rule in the next opening."""
+    width = neighbor.labels.shape[1]
+    for (row, pitch), dots in train.lines.items():
+        # Use the entire band. Picking a subset can turn label ink into a rule.
+        short = neighbor.bands.get(row, [])
+        if len(short) not in (1, 2) or width >= (len(short) + 1) * (pitch + PITCH_TOLERANCE):
+            continue
+        if _continues(train, dots, pitch, neighbor, row, sorted(short)):
+            return True
+    return False
+
+
+def _continues(train: _Dots, dots: list[_Dot], pitch: float, neighbor: _Dots, row: int, short: list[_Dot]) -> bool:
+    # Clipping at a vertical rule moves a dot's center toward the interior.
+    # Fit the fractional pitch to whole dots, counting positions lost to text.
+    span = train.labels.shape[1]
+    whole = [d for d in dots if not d.clipped(span)]
+    if len(whole) < 2:
+        return False
+    centers = np.array([d.center for d in whole])
+    steps = np.diff(centers)
+    direct = np.abs(steps - pitch) <= PITCH_TOLERANCE
+    if not direct.any():
+        return False
+    slots = np.r_[0, np.cumsum(np.maximum(1, np.rint(steps / steps[direct].mean())))]
+    spacing, origin = np.polyfit(slots, centers, 1)
+    width = neighbor.labels.shape[1]
+    if width >= (len(short) + 1) * spacing:
+        return False
+    on_left = neighbor.left < train.left
+    reach = dots[0].center if on_left else span - dots[-1].center
+    if reach > spacing + PITCH_TOLERANCE:
+        return False
+
+    # Reject a neighboring numeral or stroke crossing the dots, such as ١٠.
+    rows = [row, *(d.mid for d in short)]
+    ink = neighbor.labels[min(rows) : max(rows) + 1]
+    if not np.isin(ink, [0, *(d.label for d in short)]).all():
+        return False
+    dw = median_low([d.width for d in whole])
+    dh = median_low([d.height for d in whole])
+    for d in short:
+        if abs(d.height - dh) > 1 or d.width > dw + 1 or (d.width < dw - 1 and not d.clipped(width)):
+            return False
+
+    if len(short) == 2:
+        # A divider can restart the pattern. Require consecutive dots and
+        # account for any part of an edge dot lost to the trimmed fringe.
+        first, last = short
+        shift = sum(max(0, dw - d.width) / 2 for d in short if d.clipped(width))
+        gap = last.center - first.center
+        return bool(
+            spacing - PITCH_TOLERANCE - shift <= gap <= spacing + PITCH_TOLERANCE
+            and max(first.center, width - last.center) <= spacing + PITCH_TOLERANCE
+        )
+
+    # A single dot must be the only interior position predicted by a long,
+    # regular train continuing across the actual width of the divider.
+    dot = short[0]
+    if dot.clipped(width) or direct.sum() < max(4, 0.75 * len(steps)):
+        return False
+    if np.max(np.abs(centers - (origin + slots * spacing))) > 1:
+        return False
+    offset = train.left + origin - neighbor.left
+    slot = round((dot.center - offset) / spacing)
+    predicted = offset + slot * spacing
+    return bool(
+        abs(predicted - dot.center) <= 1
+        and max(predicted, width - predicted) < spacing + 1
+        and (slot >= -2 if on_left else slot <= slots[-1] + 2)
+    )
 
 
 def _has_separator(gray: np.ndarray, row: list[Opening], lines: list[Box]) -> bool:
-    previous = set()
+    previous = None
     for cell, line in zip(row, lines):
         x, y, right, bottom = cell.box
         # Ignore a one-pixel fringe of antialiased rule ink on all four sides.
@@ -231,9 +344,16 @@ def _has_separator(gray: np.ndarray, row: list[Opening], lines: list[Box]) -> bo
         dark = pixels < np.percentile(pixels, 90) - PAPER_TOLERANCE
         if _divider_ink(dark, cell, line):
             return True
-        dotted = _dotted_lines(dark)
-        if any(abs(a - b) <= 1 and abs(pa - pb) <= PITCH_TOLERANCE for a, pa in previous for b, pb in dotted):
-            return True
+        dotted = _dotted_lines(dark, x + 1)
+        if previous is not None:
+            if any(
+                abs(a - b) <= 1 and abs(pa - pb) <= PITCH_TOLERANCE
+                for a, pa in previous.lines
+                for b, pb in dotted.lines
+            ):
+                return True
+            if _narrow_support(previous, dotted) or _narrow_support(dotted, previous):
+                return True
         previous = dotted
     return False
 

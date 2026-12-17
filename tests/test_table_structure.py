@@ -284,16 +284,81 @@ def test_sparse_dots_with_crossing_letters_need_only_two_openings(phase):
     assert reconcile_cells(cells, image, box, lines) == cells
 
 
-def test_faint_dotted_rule_with_fractional_pitch():
-    image = drawing(XS, YS)
-    cells = predictions(XS, [20, 55, 95, 160, 240])
-    lines = [(x + 3, y, end - 3, y + 35) for y in (45, 110, 183) for x, end in zip(XS, XS[1:])]
-    assert len(reconcile_cells(cells, image, BOX, lines)) == 12
-    for x in np.arange(24, 417, 14.5):
-        stripe = image[54:57, int(x) : int(x) + 2]
-        np.minimum(stripe, 232, out=stripe)
+@pytest.mark.parametrize(
+    "xs, pitch, dot_width, phases",
+    [
+        (XS, 14.5, 2, [4]),
+        ([20, 50, 420], 14.5, 2, np.arange(0, 14.5, 0.5)),
+        ([20, 390, 420], 14.5, 2, np.arange(0, 14.5, 0.5)),
+        ([20, 48, 420], 15.8, 3, [1]),  # Two dots, one clipped to a pixel.
+        ([20, 60, 420], 14.5, 3, [8.5]),  # Three dots with the last one clipped.
+    ],
+)
+def test_faint_dotted_rule_with_fractional_pitch(xs, pitch, dot_width, phases):
+    image = drawing(xs, YS)
+    cells = predictions(xs, [20, 55, 95, 160, 240])
+    lines = [(x + 3, y, end - 3, y + 35) for y in (45, 110, 183) for x, end in zip(xs, xs[1:])]
+    assert len(reconcile_cells(cells, image, BOX, lines)) == 3 * (len(xs) - 1)
+    for phase in phases:
+        ruled = image.copy()
+        for x in np.arange(20 + phase, 420, pitch):
+            stripe = ruled[54:57, int(x) : int(x) + dot_width]
+            np.minimum(stripe, 232, out=stripe)
+        assert printed_grid(ruled, BOX) is not None
+        assert reconcile_cells(cells, ruled, BOX, lines) == cells, phase
+
+
+@pytest.mark.parametrize(
+    "dots, keep",
+    [
+        ([(34, 54, 2, 3)], True),  # The only visible position on the neighboring pattern.
+        ([(28, 54, 2, 3), (43, 54, 2, 3)], True),  # Two dots can restart at a divider.
+        ([], False),
+        ([(36, 54, 2, 3)], False),  # A clean, central dot off the expected pattern.
+        ([(34, 56, 2, 3)], False),
+        ([(34, 55, 1, 1)], False),
+        ([(33, 54, 4, 4)], False),
+        ([(26, 48, 2, 14), (34, 54, 2, 3)], False),  # ١٠ beside a dotted leader.
+        ([(27, 54, 2, 3), (34, 54, 2, 3)], False),
+        ([(28, 54, 2, 3), (43, 54, 2, 3), (35, 56, 1, 1)], False),
+    ],
+)
+def test_a_leader_needs_matching_ink_in_the_narrow_column(dots, keep):
+    xs = [20, 50, 420]
+    image = drawing(xs, YS)
+    cells = predictions(xs, [20, 55, 95, 160, 240])
+    lines = [(x + 3, y, end - 3, y + 35) for y in (45, 110, 183) for x, end in zip(xs, xs[1:])]
+    for x in np.arange(63.5, 417, 14.5):
+        image[54:57, int(x) : int(x) + 2] = 232
+    for x, y, w, h in dots:
+        image[y : y + h, x : x + w] = 232
     assert printed_grid(image, BOX) is not None
-    assert reconcile_cells(cells, image, BOX, lines) == cells
+    assert len(reconcile_cells(cells, image, BOX, lines)) == (8 if keep else 6)
+
+
+@pytest.mark.parametrize("divider", [60, 90])
+def test_a_short_pattern_cannot_leave_an_interior_dot_missing(divider):
+    xs = [20, divider, 420]
+    cells = predictions(xs, [20, 55, 95, 160, 240])
+    lines = [(x + 3, y, end - 3, y + 35) for y in (45, 110, 183) for x, end in zip(xs, xs[1:])]
+    image = drawing(xs, YS)
+    for x in range(25, 417, 14):
+        if 40 < x < divider:
+            continue
+        stripe = image[54:57, x : x + 2]
+        np.minimum(stripe, 232, out=stripe)
+    assert len(reconcile_cells(cells, image, BOX, lines)) == 6
+
+
+def test_two_short_patterns_cannot_establish_a_separator():
+    xs = [20, 50, 80]
+    box = (20, 20, 80, 240)
+    image = drawing(xs, YS)
+    cells = predictions(xs, [20, 55, 95, 160, 240])
+    lines = [(x + 3, y, x + 27, y + 35) for y in (45, 110, 183) for x in xs[:-1]]
+    for x in (24, 38, 53, 67):
+        image[54:57, x : x + 2] = 232
+    assert len(reconcile_cells(cells, image, box, lines)) == 6
 
 
 @pytest.mark.parametrize("offset,starts", [(1, 16), (2, 12), (3, 12)])
