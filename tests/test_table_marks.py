@@ -364,12 +364,45 @@ def test_separate_bands_surround_a_populated_row_without_changing_its_values():
     assert table_cells(boxes, ["١", "٢", "–", "-"], marks=marks) == [["-", ""], ["٢", "١"], ["–", ""]]
 
 
-def test_a_mark_without_a_recorded_band_still_uses_its_peers():
+def test_a_recovered_mark_cannot_shift_the_anchor_for_another_mark():
+    from waraqa.book.tables import TableMark, table_cells
+
+    # Both marks lost their peers. The first would move the upper row's
+    # median from 30 to 35, drawing the second away from the closer row.
+    boxes = [(30, 25, 60, 35), (30, 47, 60, 57), (90, 36, 100, 44), (140, 39, 150, 47)]
+    marks = {2: TableMark(boxes[2], (), (70, 120), (22, 59)), 3: TableMark(boxes[3], (), (120,), (22, 59))}
+    expected = [["", "-", "—"], ["–", "", "—"]]
+    assert table_cells(boxes, ["—", "—", "-", "–"], marks=marks) == expected
+
+
+def test_a_partially_retained_peer_group_takes_priority_over_a_nearer_dash():
+    from waraqa.book.table_marks import local_marks
+    from waraqa.book.tables import TableMark, table_cells
+
+    boxes = [(30, 25, 60, 45), (30, 47, 60, 57), (90, 45, 100, 51)]
+    # The original peers are page lines 0 and 2. Only line 2 made the cut.
+    mark = TableMark(boxes[2], (0, 2), (70,), (22, 59))
+    marks = local_marks({4: mark}, [2, 3, 4])
+    assert table_cells(boxes, ["١", "—", "-"], marks=marks) == [["-", "١"], ["", "—"]]
+
+
+@pytest.mark.parametrize("peers, row", [((0,), 0), ((), 1)])
+def test_a_mark_without_a_recorded_band_uses_its_peers_or_the_nearest_row(peers, row):
     from waraqa.book.tables import TableMark, table_cells
 
     boxes = [(30, 25, 60, 45), (30, 60, 60, 80), (90, 52, 100, 58)]
-    marks = {2: TableMark(boxes[2], (0,), (70,))}
-    assert table_cells(boxes, ["١", "٢", "-"], marks=marks) == [["-", "١"], ["", "٢"]]
+    marks = {2: TableMark(boxes[2], peers, (70,))}
+    expected = [["", "١"], ["", "٢"]]
+    expected[row][0] = "-"
+    assert table_cells(boxes, ["١", "٢", "-"], marks=marks) == expected
+
+
+def test_only_marks_without_recorded_bands_use_the_original_geometric_fallback():
+    from waraqa.book.tables import TableMark, table_cells
+
+    boxes = [(30, 25, 50, 35), (52, 25, 72, 35)]
+    marks = {i: TableMark(box, (), (51,)) for i, box in enumerate(boxes)}
+    assert table_cells(boxes, ["-", "–"], marks=marks) == [["-"], ["–"]]
 
 
 def test_close_dashes_in_two_rows_share_columns_even_across_a_whitespace_cut():

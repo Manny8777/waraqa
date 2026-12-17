@@ -366,7 +366,7 @@ def _join(ids: list[int], boxes: Sequence[Sequence[float]], texts: Sequence[str]
 
 @dataclass(frozen=True)
 class TableMark:
-    """A recovered line with its verified peers and bordering dividers."""
+    """A recovered line with its verified peers, bordering dividers and printed row."""
 
     box: Box
     peers: tuple[int, ...]
@@ -426,36 +426,37 @@ def _marked_columns(xs: Sequence[float], cuts: list[float], marks: dict[int, Tab
 def _attach_marks(
     marks: dict[int, TableMark], rows: list[list[int]], columns: list[int], ys: Sequence[float]
 ) -> list[list[int]]:
+    # Only original detections can support a row. Earlier attachments
+    # occupy a column but cannot move the row center for the next mark.
+    placed = [row.copy() for row in rows]
     separate: dict[tuple[float, float], list[int]] = {}
     for i, mark in marks.items():
-        # An inset table can exclude every peer. In that case only original
-        # detections inside the printed opening can anchor the mark.
         candidates = []
         for r, row in enumerate(rows):
             if mark.peers:
-                centers = [ys[j] for j in row if j in mark.peers and j not in marks]
+                centers = [ys[j] for j in row if j in mark.peers]
             elif mark.band is not None:
+                # An inset asset can exclude every peer in the printed row.
                 top, bottom = mark.band
-                centers = [ys[j] for j in row if j not in marks and top <= ys[j] <= bottom]
+                centers = [ys[j] for j in row if top <= ys[j] <= bottom]
             else:
                 continue
             if centers:
-                taken = any(columns[j] == columns[i] for j in row)
+                taken = any(columns[j] == columns[i] for j in placed[r])
                 support = len(centers) if mark.peers else 0
                 candidates.append((taken, -support, abs(ys[i] - median(centers)), r))
         if candidates:
-            rows[min(candidates)[-1]].append(i)
+            placed[min(candidates)[-1]].append(i)
         elif mark.band is not None:
             separate.setdefault(mark.band, []).append(i)
         else:
             # Older callers can supply marks without a printed interval.
-            min(rows, key=lambda row: abs(ys[i] - ys[row[0]])).append(i)
+            min(placed, key=lambda row: abs(ys[i] - ys[row[0]])).append(i)
 
     if not separate:
-        return rows
-    # Order mark-only rows by the printed band. Attached marks cannot change
-    # the order of the original row groups.
-    ordered = [(median(ys[j] for j in row if j not in marks), row) for row in rows]
+        return placed
+    # Interleave mark-only bands without reordering original row groups.
+    ordered = [(median(ys[j] for j in row), placed[r]) for r, row in enumerate(rows)]
     ordered.extend(((top + bottom) / 2, row) for (top, bottom), row in separate.items())
     return [row for _, row in sorted(ordered, key=lambda pair: pair[0])]
 
