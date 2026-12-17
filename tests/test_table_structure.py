@@ -416,6 +416,18 @@ def test_a_leader_needs_matching_ink_in_the_narrow_column(dots, keep):
     assert keeps_blank_row(xs, image) is keep
 
 
+def test_a_dark_zero_does_not_extend_a_faint_leader():
+    xs = [20, 48, 420]
+    image = drawing(xs, YS)
+    for x in np.arange(50, 418, 14.5):
+        image[54:57, int(x) : int(x) + 2] = 232
+    # Same position and dimensions as a rasterized 11 px Amiri ٠.
+    image[54:57, 34:37] = 232
+    assert keeps_blank_row(xs, image)
+    image[54:57, 34:37] = [[216, 193, 255], [113, 2, 242], [218, 128, 255]]
+    assert not keeps_blank_row(xs, image)
+
+
 @pytest.mark.parametrize(
     "dot, train, keep",
     [
@@ -455,6 +467,28 @@ def test_two_short_patterns_cannot_establish_a_separator():
     image = drawing(xs, YS)
     for x in (24, 38, 53, 67):
         image[54:57, x : x + 2] = 232
+    assert not keeps_blank_row(xs, image)
+
+
+@pytest.mark.parametrize("left, keep", [(20, False), (18, True)])
+def test_a_pair_needs_three_whole_dots_in_the_neighboring_opening(left, keep):
+    xs = [left, 60, 90, 420]
+    image = drawing(xs, YS)
+    # Moving the frame clips the first dot to a one-pixel edge speck.
+    for x in (22, 36, 50, 64, 78):
+        image[54:57, x : x + 2] = 232
+    assert keeps_blank_row(xs, image) is keep
+
+
+def test_a_clipped_speck_of_a_different_height_cannot_change_the_pitch():
+    xs = [20, 66, 420]
+    image = drawing(xs, YS)
+    for x in np.arange(72, 418, 18.5):
+        image[55, int(x)] = 232
+    # Two irregular edge fragments surround a one-pixel-high dot.
+    image[54, 23] = image[53:55, 24:26] = 232
+    image[55, 44:46] = 232
+    image[55:57, 63] = 232
     assert not keeps_blank_row(xs, image)
 
 
