@@ -194,6 +194,7 @@ def test_a_dash_cannot_reclassify_the_page_as_a_picture():
     assert [a.label for a in page.assets] == ["table"]
     assert all(line.role == Role.BODY for line in page.lines[: len(body)])
     assert result.boxes == body + peers
+    assert not result.marks
 
 
 def test_hollow_marks_and_unreadable_neighbors_do_not_supply_evidence():
@@ -257,3 +258,119 @@ def test_one_low_digit_cannot_pull_down_the_numeric_baseline(y, expected):
     image.paste(12, (82, 47, 86, 91))
     model = models(Reader(originals=["٩٩٩", "على"]))
     assert detect(model, image, boxes=list(PEERS)).texts[2:] == expected
+
+
+def five_columns():
+    image = np.full((220, 540), 221, np.uint8)
+    for x in range(20, 521, 100):
+        image[19:182, x - 1 : x + 2] = 5
+    for y in (20, 100, 180):
+        image[y - 1 : y + 2, 19:522] = 5
+    return image
+
+
+def marked_page(image, boxes, texts, *, tables=None):
+    from waraqa.book import export
+    from waraqa.book.render import BookRenderer
+
+    region = Region("table", (20, 20, 520, 180), 0.98)
+    page = Image.fromarray(image)
+    det = detect(models(Reader(originals=texts), [region]), page, boxes=boxes)
+    assert det.texts[: len(texts)] == texts
+    result = build_page("p", page, det, SimpleNamespace(pairs=lambda *args: []), tables=tables).page
+    rows = result.assets[0].cells
+    assert next(b for b in export.blocks(BookRenderer().render([result])) if b.kind == "table").rows == rows
+    return rows
+
+
+@pytest.mark.parametrize("model_size", [None, 0, 1, 10])
+def test_multiple_dashes_cannot_split_offset_numbers_in_the_same_row(model_size):
+    from waraqa.book.tables import Cell
+
+    image = five_columns()
+    for x in (60, 460):
+        image[47:76, x : x + 4] = 12
+    for x in (158, 258, 358):
+        image[60:62, x : x + 24] = 10
+    boxes = [(38, 26, 100, 78), (438, 46, 500, 98)]
+    cells = [
+        Cell((x, y, x + 100, y + 80), r, c) for r, y in enumerate((20, 100)) for c, x in enumerate(range(20, 520, 100))
+    ]
+    model = None if model_size is None else SimpleNamespace(cells=lambda *args: cells[:model_size])
+    rows = marked_page(image, boxes, ["٩", "٨"], tables=model)
+    assert rows == [["٨", "-", "-", "-", "٩"]] + ([[""] * 5] if model_size == 10 else [])
+
+
+def test_close_dashes_in_two_rows_share_columns_even_across_a_whitespace_cut():
+    image = five_columns()
+    boxes = []
+    for y, middle in [(0, 253), (80, 263)]:
+        for x in (60, 460):
+            image[47 + y : 76 + y, x : x + 4] = 12
+        for x in (128, middle, 388):
+            image[60 + y : 62 + y, x : x + 24] = 10
+        boxes += [(24, 26 + y, 116, 78 + y), (424, 46 + y, 516, 98 + y)]
+    rows = marked_page(image, boxes, ["١", "٢", "٣", "٤"])
+    assert rows == [["٢", "-", "-", "-", "١"], ["٤", "-", "-", "-", "٣"]]
+
+
+def test_outer_marks_and_a_detected_dash_keep_distinct_columns():
+    image = five_columns()
+    for x in (160, 360):
+        image[47:76, x : x + 4] = 12
+    for x in (58, 458):
+        image[60:62, x : x + 24] = 10
+    image[140:142, 258:282] = 10
+    boxes = [(138, 36, 200, 88), (238, 116, 300, 168), (338, 36, 400, 88)]
+    assert marked_page(image, boxes, ["١", "—", "٢"]) == [["-", "٢", "", "١", "-"], ["", "", "—", "", ""]]
+
+
+@pytest.mark.parametrize("left_centers,expected_row", [([39, 49], 0), ([39], 1)])
+def test_mark_uses_peer_support_then_proximity_without_merging_existing_rows(left_centers, expected_row):
+    image = five_columns()
+    boxes = []
+    for x, cy in [*zip((60, 160), left_centers), (460, 78)]:
+        image[47:76, x : x + 4] = 12
+        boxes.append((x - 18, cy - 26, x + 38, cy + 26))
+    image[60:62, 258:282] = 10
+    rows = marked_page(image, boxes, ["٩"] * len(boxes))
+    assert len(rows) == 2
+    assert rows[0].count("٩") == len(left_centers) and rows[1].count("٩") == 1
+    assert rows[expected_row][1] == "-" and rows[1 - expected_row][1] == ""
+
+
+def test_merged_mark_opening_cannot_erase_active_columns_in_the_next_row():
+    image = five_columns()
+    image[22:99, 219:222] = 221
+    image[60:62, 158:182] = 10
+    boxes = []
+    for y, columns in [(0, [0, 4]), (80, range(5))]:
+        for c in columns:
+            x = 60 + 100 * c
+            image[47 + y : 76 + y, x : x + 4] = 12
+            boxes.append((x - 22, 36 + y, x + 40, 88 + y))
+    rows = marked_page(image, boxes, list("١٢٣٤٥٦٧"))
+    assert rows == [["٢", "", "", "-", "١"], ["٧", "٦", "٥", "٤", "٣"]]
+
+
+@pytest.mark.parametrize("separator", [True, False])
+def test_recovered_marks_cannot_hide_a_sparse_row_separator(separator):
+    from waraqa.book.tables import Cell
+
+    image = five_columns()
+    if separator:
+        image[45, 20:520:6] = 5
+    for x in (60, 460):
+        image[47:76, x : x + 4] = 12
+    for x in (158, 258, 358):
+        image[60:62, x : x + 24] = 10
+    for x in range(60, 500, 100):
+        image[127:156, x : x + 4] = 12
+    boxes = [(38, 36, 100, 88), (438, 36, 500, 88), *((x + 18, 116, x + 80, 168) for x in range(20, 520, 100))]
+    cells = [
+        Cell((x, y, x + 100, end), r, c)
+        for r, (y, end) in enumerate([(20, 45), (45, 100), (100, 180)])
+        for c, x in enumerate(range(20, 520, 100))
+    ]
+    rows = marked_page(image, boxes, ["٩"] * 7, tables=SimpleNamespace(cells=lambda *args: cells))
+    assert rows == ([[""] * 5] if separator else []) + [["٩", "-", "-", "-", "٩"], ["٩"] * 5]
