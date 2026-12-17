@@ -1,0 +1,146 @@
+"""Reader regressions for Arabic OCR in the invisible PDF layer."""
+
+from dataclasses import replace
+from itertools import product
+from unicodedata import normalize
+
+import pikepdf
+import pypdfium2 as pdfium
+import pytest
+
+from waraqa.bidi import visual_label
+from waraqa.book import Line, Page, searchable_pdf
+from waraqa.book.page import Source
+
+QUOTE = "شَاةً والداً، فَأَنْتَجَ هذَانِ وَوَلَّدَ هَذَا، فَكانَ لِهذَا وَادٍ مِنَ الإِبلِ"
+CITATION = "[النِسَاء: ٨٥]"
+
+
+def _page(tmp_path, *texts, native=False, pdf_rotation=0, rotation=0, pitch=7):
+    src = tmp_path / "source.pdf"
+    with pikepdf.Pdf.new() as doc:
+        page = doc.add_blank_page(page_size=(760, 760))
+        page.CropBox = pikepdf.Array([10, 15, 740, 745])
+        page.Rotate = pdf_rotation
+        page.contents_add(b"0.5 g 30 420 400 70 re f\n")
+        if native:
+            page.Resources.Font = pikepdf.Dictionary(
+                FVW=pikepdf.Dictionary(
+                    Type=pikepdf.Name.Font, Subtype=pikepdf.Name.Type1, BaseFont=pikepdf.Name.Helvetica
+                )
+            )
+            page.contents_add(b"BT /FVW 14 Tf 50 680 Td (Visible) Tj ET\n")
+        doc.save(src)
+    lines = []
+    for i, text in enumerate(texts):
+        y = 110 + 50 * i
+        lines.append(Line((40, y, 40 + round(pitch * len(text)), y + 40), text, visual_label(text)))
+    return Page("p1", 730, 730, lines, [], [], [], source=Source(str(src), 0, 1), rotation=rotation)
+
+
+def _export(tmp_path, page, name="out.pdf"):
+    out = tmp_path / name
+    assert searchable_pdf.write_searchable_pdf([page], tmp_path, out) == 1
+    return out
+
+
+def _read(path):
+    with pdfium.PdfDocument(path) as doc:
+        page = doc[0]
+        return page.get_textpage().get_text_bounded(), page.render().to_pil().tobytes()
+
+
+def test_mupdf_quote_and_final_marks_stay_on_their_own_lines(tmp_path):
+    mu = pytest.importorskip("pymupdf")
+    texts = ["الكلام الطيب", QUOTE, "ثُمَّ انْطَلِقْ", "قَالَ رَسُولُ الله - عَلَيهِ السَّلَامُ", "سَلَامٌ عَلَيْكُمْ"]
+    page = _page(tmp_path, *texts)
+    with mu.open(_export(tmp_path, page)) as doc:
+        p = doc[0]
+        assert [s.rstrip(" ") for s in p.get_text().splitlines()] == texts
+        hits = p.search_for(QUOTE)
+        x, y, end, bottom = page.lines[1].box
+        assert hits and all(x <= r.x0 <= r.x1 <= end + 0.1 and y <= r.y0 <= r.y1 <= bottom for r in hits)
+        assert max(r.x1 for r in hits) - min(r.x0 for r in hits) > 0.95 * (end - x)
+        final = p.search_for("انْطَلِقْ")
+        assert final and all(40 <= r.x0 <= r.x1 < 110 and 210 <= r.y0 <= r.y1 <= 250 for r in final)
+
+
+@pytest.mark.parametrize("native", [False, True])
+def test_marked_text_survives_reexport_without_duplicate_or_visible_ink(tmp_path, native):
+    texts = ["نَصٌّ عَرَبِيٌّ قَصِيرٌ", CITATION, "قَالَ ١٢٣٤٥٦٧٨٩٠١٢٣٤٥٦٧٨٩٠"]
+    page = _page(tmp_path, *texts, native=native)
+    source = _read(page.source.pdf)
+    first = _export(tmp_path, page)
+    second = _export(tmp_path, replace(page, source=Source(str(first), 0, 1)), "second.pdf")
+    for path in [first, second]:
+        text, image = _read(path)
+        assert image == source[1]
+        assert [normalize("NFC", s.rstrip(" ")) for s in text.splitlines()] == [
+            *source[0].splitlines(),
+            *(normalize("NFC", t) for t in texts),
+        ]
+        with pikepdf.open(path) as doc:
+            fonts = doc.pages[0].Resources.Font
+            assert "/FGL" not in fonts
+            if native:
+                assert fonts.FVW.BaseFont == pikepdf.Name.Helvetica
+            assert not doc.pages[0].Resources.get("/XObject")
+
+
+@pytest.mark.parametrize("pdf_rotation,rotation", list(product((0, 90, 180, 270), (0, 90, 270)))[1:])
+def test_rotated_marks_keep_the_fixed_width_font(tmp_path, pdf_rotation, rotation):
+    page = _page(tmp_path, "قَالَ اللهُ تَعَالَى", "ثُمَّ انْطَلِقْ", pdf_rotation=pdf_rotation, rotation=rotation, pitch=4)
+    out = _export(tmp_path, page)
+    assert _read(out)[1] == _read(page.source.pdf)[1]
+    with pikepdf.open(out) as doc:
+        assert set(doc.pages[0].Resources.Font.keys()) == {"/FGL"}
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "كتاب ١٢٣",
+        "بَابٌ test 42",
+        "2024-10-15 قَالَ",
+        "قَالَ ۱۲٫۳۴ عَامًا",
+        "بَابٌ\u200f كِتَابٌ",
+        "قَالَ 😀",
+        "َِّْ",
+        "ك" + "َ" * 8 + "تاب",
+    ],
+)
+def test_plain_and_unsupported_lines_keep_their_visual_text(tmp_path, text):
+    page = _page(tmp_path, text)
+    with pikepdf.open(_export(tmp_path, page)) as pdf:
+        stream = pdf.pages[0].Contents[-1].read_bytes()
+        assert visual_label(text).encode("utf-16-be").hex().upper().encode() in stream
+        assert set(pdf.pages[0].Resources.Font.keys()) == {"/FGL"}
+
+
+def test_large_mark_overlap_does_not_split_words_in_poppler(tmp_path):
+    text = "كِتَابٌ وَمُجَلَّدٌ ١٢٣٤٥٦"
+    for pitch, expected in [(7, "/FVW"), (12, "/FGL")]:
+        page = _page(tmp_path, text, pitch=pitch)
+        with pikepdf.open(_export(tmp_path, page, f"width-{pitch}.pdf")) as doc:
+            assert expected in doc.pages[0].Resources.Font
+
+
+def test_pdfium_selects_each_digit_once_inside_marked_line(tmp_path):
+    digits = "١٢٣٤٥٦٧٨٩٠١٢٣٤٥٦٧٨٩٠"
+    page = _page(tmp_path, f"قَالَ {digits} ثُمَّ")
+    with pdfium.PdfDocument(_export(tmp_path, page)) as doc:
+        text = doc[0].get_textpage()
+        matches = text.search(digits)
+        start, length = matches.get_next()
+        assert length == len(digits)
+        assert matches.get_next() is None
+        boxes = [text.get_charbox(i) for i in range(start, start + length)]
+        assert all(x1 - x0 > 4 for x0, _, x1, _ in boxes)
+        assert all(a[2] <= b[0] + 0.1 for a, b in zip(boxes, boxes[1:]))
+
+
+def test_mupdf_keeps_quranic_marks_and_spaced_hyphen_in_reading_order(tmp_path):
+    mu = pytest.importorskip("pymupdf")
+    texts = ["مقدمة", "سَبِيلِ ٱللَّهِ - لَهُ عِلْمٌ", "وَزِدْنِي عِلْمًاۖ", "كَلِمَةٌ - أُخْرَى"]
+    with mu.open(_export(tmp_path, _page(tmp_path, *texts))) as pdf:
+        assert [s.rstrip(" ") for s in pdf[0].get_text().splitlines()] == texts

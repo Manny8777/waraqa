@@ -13,7 +13,9 @@ import sys
 import tempfile
 import unicodedata
 from collections.abc import Callable, Mapping, Sequence
+from itertools import groupby
 from pathlib import Path
+from typing import NamedTuple
 
 import pikepdf
 from pikepdf import Array, ContentStreamInstruction, Dictionary, Name, Operator, Stream
@@ -861,6 +863,107 @@ def _next_font_key(used: set[str], prefix: str) -> str:
     return key
 
 
+# Advances are in thousandths of an em. A positive mark width keeps PDFKit
+# from dropping the next glyph at the same position.
+_MARK_ADVANCE = 140
+_SPACE_ADVANCE = 330
+
+
+class _Cluster(NamedTuple):
+    text: str
+    marks: str
+    advance: int
+
+    @property
+    def rewind(self) -> int:
+        return _MARK_ADVANCE * len(self.marks)
+
+
+def _line_geometry(box: list[float]) -> tuple[float, float, float]:
+    x0, y0, x1, y1 = box
+    height = y1 - y0
+    return max(1.0, x1 - x0), max(1.0, height * 0.85), y1 - 0.15 * height
+
+
+def _arabic_run(text: str) -> bool:
+    return any(unicodedata.bidirectional(c) in ("AL", "AN") for c in text) and not any(
+        ord(c) > 0xFFFF or unicodedata.category(c) == "Cf" or unicodedata.bidirectional(c) in ("L", "EN") for c in text
+    )
+
+
+def _marked_clusters(text: str) -> list[_Cluster] | None:
+    """Plan the visual OCR stream. A mark can precede its logical base in this order."""
+    # Identity-H consumes two bytes per CID in a PDF string (at most 65535 bytes).
+    if len(text) > 32767 or not any("\u0600" <= c <= "\u08ff" and unicodedata.category(c) == "Mn" for c in text):
+        return None
+    clusters = []
+    i = 0
+    while i < len(text):
+        # Keep a spaced hyphen neutral. A separate minus can switch the rest of
+        # the line to LTR in MuPDF, even when both words around it are Arabic.
+        if text.startswith(" - ", i):
+            base = " - "
+        elif unicodedata.category(text[i]) == "Mn":
+            base = ""
+        else:
+            base = text[i]
+        i += len(base)
+        start = i
+        while i < len(text) and unicodedata.category(text[i]) == "Mn":
+            i += 1
+        marks = text[start:i]
+        if len(base or " ") + len(marks) > 8:
+            return None
+        advance = 500 * len(base) + _MARK_ADVANCE * len(marks)
+        if not marks and base == " ":
+            advance = _SPACE_ADVANCE
+        if marks and base in ("", " ", " - "):
+            # PDF.js otherwise moves the space inside the word. At the visual
+            # left edge a trailing blank anchors the mark to this line.
+            clusters.append(_Cluster((base or " ") + marks, "", advance))
+        else:
+            clusters.append(_Cluster(base, marks, advance))
+    return clusters
+
+
+def _marked_ops(
+    box: list[float],
+    text: str,
+    visible_box: list[float],
+    get_font: Callable[[int], tuple[str, _VarWidthFontBuilder]],
+) -> str | None:
+    clusters = _marked_clusters(text)
+    if not clusters:
+        return None
+    span, size, baseline = _line_geometry(box)
+    total = sum(c.advance for c in clusters)
+    unit = span / total
+    # Poppler splits the word if a mark overlaps by half an em or more.
+    if max(c.rewind for c in clusters) * unit >= 0.5 * size:
+        return None
+
+    font_key, font = get_font(len(text))
+    x, y = _view_to_user_point(box[0], baseline, visible_box, 0)
+    ops = [f"/{font_key} {size:.3f} Tf {100000 * unit / size:.4f} Tz"]
+    origin = 0
+    offset = 0
+    codes = []
+    for c in clusters:
+        # MuPDF ignores the advance of nonspacing marks. Give the preceding
+        # glyph the combined advance and position each mark inside that span.
+        codes.append(f"{font.add(c.text, c.advance - c.rewind, c.advance):04X}")
+        offset += c.advance
+        if c.marks:
+            codes.append(f"> {c.rewind} <")
+            codes.extend(f"{font.add(m, _MARK_ADVANCE, _MARK_ADVANCE):04X}" for m in c.marks)
+        if c.marks or offset == total:
+            # PDF.js skips the advance too, so restore the next position explicitly.
+            ops.append(f"1 0 0 1 {x + unit * origin:.4f} {y:.4f} Tm [<{''.join(codes)}>] TJ")
+            codes.clear()
+            origin = offset
+    return " ".join(ops)
+
+
 def _add_text_layer(
     pdf: pikepdf.Pdf,
     page: pikepdf.Page,
@@ -881,11 +984,15 @@ def _add_text_layer(
         ]
     ] = (),
 ):
-    need_glyphless = bool(runs) or any(len(item) < 4 or not item[3] or len(item[3]) < 2 for item in prefix_runs)
-    font_key = FONT_KEY
-    if need_glyphless:
-        font = font or _glyphless_font(pdf)
-        font_key = _allocate_font_key(page, font)
+    font_key = None
+
+    def _plain_font() -> str:
+        nonlocal font, font_key
+        if font_key is None:
+            font = font or _glyphless_font(pdf)
+            font_key = _allocate_font_key(page, font)
+        return font_key
+
     used_keys = _existing_font_keys(page)
     var_builders: list[tuple[str, _VarWidthFontBuilder]] = []
 
@@ -918,13 +1025,35 @@ def _add_text_layer(
                     )
                 )
             else:
-                prefix_parts.append(_run_oriented(box, text, visible_box, basis, font_key=font_key))
+                prefix_parts.append(_run_oriented(box, text, visible_box, basis, font_key=_plain_font()))
         elif len(item) == 3:
             box, text, basis = item
-            prefix_parts.append(_run_oriented(box, text, visible_box, basis, font_key=font_key))
+            prefix_parts.append(_run_oriented(box, text, visible_box, basis, font_key=_plain_font()))
         else:
             box, text = item
-            prefix_parts.append(_run(box, text, visible_box, 0, font_key=font_key, pdf_rotation=0))
+            prefix_parts.append(f"BT 3 Tr {_line_ops(box, text, visible_box, 0, _plain_font(), 0)} ET\n")
+
+    def eligible(run: tuple[list[float], str]) -> bool:
+        # Preserve the existing selection geometry on rotated baselines.
+        return not (rotation or pdf_rotation) and _arabic_run(run[1])
+
+    body = []
+    for rtl, lines in groupby(runs, key=eligible):
+        parts = []
+        marked = False
+        for box, text in lines:
+            ops = _marked_ops(box, text, visible_box, _get_var_builder) if rtl else None
+            if ops is None:
+                ops = _line_ops(box, text, visible_box, rotation, _plain_font(), pdf_rotation)
+            else:
+                marked = True
+            parts.append(ops)
+        # BT resets MuPDF's direction to LTR. Share one text object across
+        # consecutive Arabic lines to keep leading neutrals on the RTL side.
+        if marked:
+            parts = ["\n".join(parts)]
+        body.extend(f"BT 3 Tr {ops} ET\n" for ops in parts)
+
     if var_builders:
         raw_res = page.obj.get(Name.Resources)
         if raw_res is None:
@@ -938,11 +1067,7 @@ def _add_text_layer(
             fonts[Name("/" + vkey)] = vbuilder.build_pdf_font(pdf)
         resources[Name.Font] = fonts
         page.obj[Name.Resources] = resources
-    prefix_body = "".join(prefix_parts)
-    body = "".join(
-        _run(box, text, visible_box, rotation, font_key=font_key, pdf_rotation=pdf_rotation) for box, text in runs
-    )
-    content = (header + prefix_body + body + "Q\n").encode()
+    content = (header + "".join(prefix_parts) + "".join(body) + "Q\n").encode()
     page.contents_add(Stream(pdf, content), prepend=False)
     return font
 
@@ -1858,7 +1983,7 @@ def _run_oriented(
     return f"BT 3 Tr /{font_key} {size:.2f} Tf {stretch:.2f} Tz {tm} Tm <{hex_text}> Tj ET\n"
 
 
-def _run(
+def _line_ops(
     box: list[float],
     text: str,
     visible_box: list[float],
@@ -1867,10 +1992,9 @@ def _run(
     pdf_rotation: int = 0,
 ) -> str:
     """Emit a PDF invisible text run mapped through CropBox, PDF /Rotate, and auto-rotation."""
-    x0, y0, x1, y1 = box
-    size = max(1.0, (y1 - y0) * 0.85)
-    stretch = 100.0 * max(1.0, x1 - x0) / (len(text) * 0.5 * size)
-    y_base = y1 - 0.15 * (y1 - y0)
+    x0 = box[0]
+    span, size, y_base = _line_geometry(box)
+    stretch = 100.0 * span / (len(text) * 0.5 * size)
     vx0, vy0, vx1, vy1 = visible_box
     vw, vh = vx1 - vx0, vy1 - vy0
     view_w, view_h = (vh, vw) if pdf_rotation in (90, 270) else (vw, vh)
@@ -1895,7 +2019,7 @@ def _run(
     if a == 0.0 and d == 0.0:
         a = d = 0.0001
     tm = f"{a:g} {b:g} {c:g} {d:g} {px:.2f} {py:.2f}"
-    return f"BT 3 Tr /{font_key} {size:.2f} Tf {stretch:.2f} Tz {tm} Tm <{hex_text}> Tj ET\n"
+    return f"/{font_key} {size:.2f} Tf {stretch:.2f} Tz {tm} Tm <{hex_text}> Tj"
 
 
 def _ttf_checksum(data: bytes) -> int:
