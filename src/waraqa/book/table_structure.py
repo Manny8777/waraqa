@@ -174,6 +174,7 @@ class _Dot(NamedTuple):
     top: int
     height: int
     label: int
+    contrast: float
 
     @property
     def mid(self) -> int:
@@ -208,7 +209,7 @@ def _measure_dots(dots: list[_Dot], width: int) -> tuple[list[float], int]:
     return centers, typical
 
 
-def _dotted_lines(dark: np.ndarray, left: int) -> _Dots:
+def _dotted_lines(dark: np.ndarray, contrast: np.ndarray, left: int) -> _Dots:
     """Keep isolated dots and verified (scanline, pitch) pairs for one opening."""
     height, width = dark.shape
     # Short runs across a scanline can be the stems of an entire line of text.
@@ -218,7 +219,8 @@ def _dotted_lines(dark: np.ndarray, left: int) -> _Dots:
     for label, (x, y, w, h, _) in enumerate(stats[1:], 1):
         if h > max(4, height // 18) or w > max(6, height // 12) or h > max(3, 2 * w):
             continue
-        dot = _Dot(float(x + w / 2), int(w), int(y), int(h), label)
+        peak = float(contrast[y : y + h, x : x + w].max())
+        dot = _Dot(float(x + w / 2), int(w), int(y), int(h), label, peak)
         for row in range(dot.mid - 1, dot.mid + 2):
             bands[row].append(dot)
     found = {}
@@ -308,6 +310,10 @@ def _continues(train: _Dots, neighbor: _Dots, row: int, pitch: float) -> bool:
     ink = neighbor.labels[top:bottom]
     if not np.isin(ink, [0, *(d.label for d in short)]).all():
         return False
+    # Clipping can make a dot fainter. A much darker mark such as a
+    # printed ٠ provides no support for a faint leader in the next cell.
+    if max(d.contrast for d in short) > 2 * median_low([d.contrast for d in whole]):
+        return False
     dw = median_low([d.width for d in whole])
     dh = median_low([d.height for d in whole])
     if len(short) == 2:
@@ -354,10 +360,11 @@ def _has_separator(gray: np.ndarray, row: list[Opening], lines: list[Box]) -> bo
         x, y, right, bottom = cell.box
         # Ignore a one-pixel fringe of antialiased rule ink on all four sides.
         pixels = gray[y + 1 : bottom - 1, x + 1 : right - 1]
-        dark = pixels < np.percentile(pixels, 90) - PAPER_TOLERANCE
+        contrast = np.percentile(pixels, 90) - pixels
+        dark = contrast > PAPER_TOLERANCE
         if _divider_ink(dark, cell, line):
             return True
-        dotted = _dotted_lines(dark, x + 1)
+        dotted = _dotted_lines(dark, contrast, x + 1)
         if previous is not None:
             if any(
                 abs(a - b) <= 1 and abs(pa - pb) <= PITCH_TOLERANCE
