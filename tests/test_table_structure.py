@@ -284,6 +284,27 @@ def test_sparse_dots_with_crossing_letters_need_only_two_openings(phase):
     assert reconcile_cells(cells, image, box, lines) == cells
 
 
+def keeps_blank_row(xs, image, *, right_inset=3):
+    # Use the same wide detector boxes with and without the faint separator.
+    box = (xs[0], YS[0], xs[-1], YS[-1])
+    cells = predictions(xs, [20, 55, 95, 160, 240])
+    lines = [(x + 3, y, end - right_inset, y + 35) for y in (45, 110, 183) for x, end in zip(xs, xs[1:])]
+    assert printed_grid(image, box) is not None
+    result = reconcile_cells(cells, image, box, lines)
+    if result == cells:
+        return True
+    assert len(result) == 3 * (len(xs) - 1)
+    return False
+
+
+def faint_rule(xs, phase, pitch=14.5, dot_width=2):
+    image = drawing(xs, YS)
+    for x in np.arange(xs[0] + phase, xs[-1], pitch):
+        stripe = image[54:57, int(x) : int(x) + dot_width]
+        np.minimum(stripe, 232, out=stripe)
+    return image
+
+
 @pytest.mark.parametrize(
     "xs, pitch, dot_width, phases",
     [
@@ -297,101 +318,71 @@ def test_sparse_dots_with_crossing_letters_need_only_two_openings(phase):
 )
 def test_faint_dotted_rule_with_fractional_pitch(xs, pitch, dot_width, phases):
     image = drawing(xs, YS)
-    cells = predictions(xs, [20, 55, 95, 160, 240])
-    lines = [(x + 3, y, end - 3, y + 35) for y in (45, 110, 183) for x, end in zip(xs, xs[1:])]
-    assert len(reconcile_cells(cells, image, BOX, lines)) == 3 * (len(xs) - 1)
+    assert not keeps_blank_row(xs, image)
     for phase in phases:
-        ruled = image.copy()
-        for x in np.arange(20 + phase, 420, pitch):
-            stripe = ruled[54:57, int(x) : int(x) + dot_width]
-            np.minimum(stripe, 232, out=stripe)
-        assert printed_grid(ruled, BOX) is not None
-        assert reconcile_cells(cells, ruled, BOX, lines) == cells, phase
+        ruled = faint_rule(xs, phase, pitch, dot_width)
+        assert keeps_blank_row(xs, ruled), phase
 
 
 @pytest.mark.parametrize("divider, end, phase, speck", [(50, 420, 0, 201), (390, 420, 6.5, 207), (50, 140, 4, 90)])
 def test_dots_above_or_below_a_rule_do_not_shift_its_pattern(divider, end, phase, speck):
     xs = [20, divider, end]
-    image = drawing(xs, YS)
-    box = (20, 20, end, 240)
-    cells = predictions(xs, [20, 55, 95, 160, 240])
-    lines = [(x + 3, y, r - 3, y + 35) for y in (45, 110, 183) for x, r in zip(xs, xs[1:])]
-    for x in np.arange(20 + phase, end, 14.5):
-        stripe = image[54:57, int(x) : int(x) + 2]
-        np.minimum(stripe, 232, out=stripe)
+    image = faint_rule(xs, phase)
     for y in (53, 57):
         # The dot on an Arabic letter can sit two scanlines from the rule.
         labeled = image.copy()
         labeled[y : y + 2, speck : speck + 2] = 0
-        assert printed_grid(labeled, box) is not None
-        assert reconcile_cells(cells, labeled, box, lines) == cells
+        assert keeps_blank_row(xs, labeled)
 
 
 def test_fractional_spacing_survives_dots_absorbed_by_a_label():
     xs = [20, 50, 420]
-    image = drawing(xs, YS)
-    cells = predictions(xs, [20, 55, 95, 160, 240])
-    lines = [(x + 3, y, end - 3, y + 35) for y in (45, 110, 183) for x, end in zip(xs, xs[1:])]
-    for x in np.arange(20, 420, 14.5):
-        stripe = image[54:57, int(x) : int(x) + 2]
-        np.minimum(stripe, 232, out=stripe)
+    image = faint_rule(xs, 0)
     # Two strokes touch the rule, leaving 44 pixels between isolated dots.
     image[57:68, [223, 237]] = 0
-    assert printed_grid(image, BOX) is not None
-    assert reconcile_cells(cells, image, BOX, lines) == cells
+    assert keeps_blank_row(xs, image)
 
 
 def test_an_edge_speck_does_not_complete_a_train_of_taller_dots():
     xs = [20, 70, 120]
     image = drawing(xs, YS)
-    cells = predictions(xs, [20, 55, 95, 160, 240])
-    lines = [(x + 3, y, x + 47, y + 35) for y in (45, 110, 183) for x in xs[:-1]]
     for left in (23, 73):
         image[55, left] = 232
         image[54:58, left + 13 : left + 17] = 232
         image[54:58, left + 30 : left + 34] = 232
-    assert len(reconcile_cells(cells, image, (20, 20, 120, 240), lines)) == 6
+    assert not keeps_blank_row(xs, image)
 
 
 @pytest.mark.parametrize("pitch, keep", [(18, True), (20, False)])
 def test_a_single_wide_dot_cannot_give_a_run_two_pitches(pitch, keep):
     xs = [20, 62, 420]
     image = drawing(xs, YS)
-    cells = predictions(xs, [20, 55, 95, 160, 240])
-    lines = [(x + 3, y, end - 3, y + 35) for y in (45, 110, 183) for x, end in zip(xs, xs[1:])]
     # The two edge marks are one pixel wide. Only the middle dot is five.
     image[54:57, [23, 59]] = 232
     image[54:57, 39:44] = 232
     for x in range(70, 417, pitch):
         image[54:57, x : x + 2] = 232
-    assert printed_grid(image, BOX) is not None
-    assert len(reconcile_cells(cells, image, BOX, lines)) == (8 if keep else 6)
+    assert keeps_blank_row(xs, image) is keep
 
 
 def test_clipped_dots_too_far_apart_do_not_match_a_leader():
     xs = [20, 48, 420]
     image = drawing(xs, YS)
-    cells = predictions(xs, [20, 55, 95, 160, 240])
-    lines = [(x + 3, y, end - 2, y + 35) for y in (45, 110, 183) for x, end in zip(xs, xs[1:])]
     image[54:57, [23, 45]] = 232
     for x in range(55, 414, 21):
         image[54:57, x : x + 4] = 232
     # At full width the edge dots would be 25 pixels apart. The leader repeats every 21.
-    assert len(reconcile_cells(cells, image, BOX, lines)) == 6
+    assert not keeps_blank_row(xs, image, right_inset=2)
 
 
 @pytest.mark.parametrize("gap, keep", [(12, False), (14, True)])
 def test_a_break_in_the_longer_run_cannot_reset_the_spacing_of_a_pair(gap, keep):
     xs = [20, 50, 132]
-    box = (20, 20, 132, 240)
     image = drawing(xs, YS)
-    cells = predictions(xs, [20, 55, 95, 160, 240])
-    lines = [(x + 3, y, r - 3, y + 35) for y in (45, 110, 183) for x, r in zip(xs, xs[1:])]
     # The longer run has gaps of 14, 15, 22 and 14 pixels.
     for x in [28, 28 + gap, 56, 70, 85, 107, 121]:
         image[54:57, x : x + 2] = 232
-    assert printed_grid(image, box) is not None
-    assert len(reconcile_cells(cells, image, box, lines)) == (8 if keep else 6)
+    assert keeps_blank_row(xs, image) is keep
 
 
 @pytest.mark.parametrize(
@@ -416,14 +407,11 @@ def test_a_break_in_the_longer_run_cannot_reset_the_spacing_of_a_pair(gap, keep)
 def test_a_leader_needs_matching_ink_in_the_narrow_column(dots, keep):
     xs = [20, 50, 420]
     image = drawing(xs, YS)
-    cells = predictions(xs, [20, 55, 95, 160, 240])
-    lines = [(x + 3, y, end - 3, y + 35) for y in (45, 110, 183) for x, end in zip(xs, xs[1:])]
     for x in np.arange(63.5, 417, 14.5):
         image[54:57, int(x) : int(x) + 2] = 232
     for x, y, w, h in dots:
         image[y : y + h, x : x + w] = 232
-    assert printed_grid(image, BOX) is not None
-    assert len(reconcile_cells(cells, image, BOX, lines)) == (8 if keep else 6)
+    assert keeps_blank_row(xs, image) is keep
 
 
 @pytest.mark.parametrize(
@@ -437,16 +425,11 @@ def test_a_leader_needs_matching_ink_in_the_narrow_column(dots, keep):
     ],
 )
 def test_lone_dot_requires_a_regular_train_and_no_missing_dots(dot, train, keep):
-    end = train[-1] + 12
-    xs = [20, 50, end]
-    box = (20, 20, end, 240)
+    xs = [20, 50, train[-1] + 12]
     image = drawing(xs, YS)
-    cells = predictions(xs, [20, 55, 95, 160, 240])
-    lines = [(x + 3, y, r - 3, y + 35) for y in (45, 110, 183) for x, r in zip(xs, xs[1:])]
     for x in [dot, *train]:
         image[54:57, x : x + 2] = 232
-    assert printed_grid(image, box) is not None
-    assert len(reconcile_cells(cells, image, box, lines)) == (8 if keep else 6)
+    assert keeps_blank_row(xs, image) is keep
 
 
 @pytest.mark.parametrize(
@@ -459,23 +442,35 @@ def test_lone_dot_requires_a_regular_train_and_no_missing_dots(dot, train, keep)
 )
 def test_a_short_pattern_needs_both_openings_to_be_covered(divider, pair, start):
     xs = [20, divider, 420]
-    cells = predictions(xs, [20, 55, 95, 160, 240])
-    lines = [(x + 3, y, end - 3, y + 35) for y in (45, 110, 183) for x, end in zip(xs, xs[1:])]
     image = drawing(xs, YS)
     for x in [*pair, *range(start, 417, 14)]:
         image[54:57, x : x + 2] = 232
-    assert len(reconcile_cells(cells, image, BOX, lines)) == 6
+    assert not keeps_blank_row(xs, image)
 
 
 def test_two_short_patterns_cannot_establish_a_separator():
     xs = [20, 50, 80]
-    box = (20, 20, 80, 240)
     image = drawing(xs, YS)
-    cells = predictions(xs, [20, 55, 95, 160, 240])
-    lines = [(x + 3, y, x + 27, y + 35) for y in (45, 110, 183) for x in xs[:-1]]
     for x in (24, 38, 53, 67):
         image[54:57, x : x + 2] = 232
-    assert len(reconcile_cells(cells, image, box, lines)) == 6
+    assert not keeps_blank_row(xs, image)
+
+
+def test_a_train_cannot_corroborate_dots_across_an_empty_column():
+    xs = [20, 50, 150, 420]
+    image = drawing(xs, YS)
+    for x in [28, 42, *range(156, 417, 14)]:
+        image[54:57, x : x + 2] = 232
+    assert not keeps_blank_row(xs, image)
+
+
+@pytest.mark.parametrize("start, keep", [(23, False), (24, True)])
+def test_a_single_dot_must_clear_the_edge(start, keep):
+    xs = [20, 48, 420]
+    image = drawing(xs, YS)
+    for x in [start, *range(start + 44, 417, 22)]:
+        image[54:57, x : x + 2] = 232
+    assert keeps_blank_row(xs, image) is keep
 
 
 @pytest.mark.parametrize("offset,starts", [(1, 16), (2, 12), (3, 12)])

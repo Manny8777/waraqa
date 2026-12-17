@@ -269,24 +269,20 @@ def _dotted_lines(dark: np.ndarray, left: int) -> _Dots:
 
 def _narrow_support(train: _Dots, neighbor: _Dots) -> bool:
     """A short pattern needs an independently verified rule in the next opening."""
-    width = neighbor.labels.shape[1]
-    for (row, pitch), dots in train.lines.items():
-        # Use the entire band. Picking a subset can turn label ink into a rule.
-        short = neighbor.bands.get(row, [])
-        if len(short) not in (1, 2) or width >= (len(short) + 1) * (pitch + PITCH_TOLERANCE):
-            continue
-        if _continues(train, dots, pitch, neighbor, row, sorted(short)):
-            return True
-    return False
+    return any(_continues(train, neighbor, row, pitch) for row, pitch in train.lines)
 
 
-def _continues(train: _Dots, dots: list[_Dot], pitch: float, neighbor: _Dots, row: int, short: list[_Dot]) -> bool:
-    # Clipping at a vertical rule moves a dot's center toward the interior.
-    # Fit the fractional pitch to whole dots, counting positions lost to text.
+def _continues(train: _Dots, neighbor: _Dots, row: int, pitch: float) -> bool:
+    # Use the entire band. Picking a subset can turn label ink into a rule.
+    short = neighbor.bands.get(row, [])
+    if len(short) not in (1, 2):
+        return False
+
+    # Edge clipping moves centers toward the interior. Only whole dots in
+    # the verified run can establish the spacing in the next opening.
+    dots = train.lines[row, pitch]
     span = train.labels.shape[1]
     whole = [d for d in dots if not d.clipped(span)]
-    if len(whole) < 2:
-        return False
     centers = np.array([d.center for d in whole])
     steps = np.diff(centers)
     direct = np.abs(steps - pitch) <= PITCH_TOLERANCE
@@ -310,14 +306,13 @@ def _continues(train: _Dots, dots: list[_Dot], pitch: float, neighbor: _Dots, ro
         return False
     dw = median_low([d.width for d in whole])
     dh = median_low([d.height for d in whole])
-    for d in short:
-        if abs(d.height - dh) > 1 or d.width > dw + 1 or (d.width < dw - 1 and not d.clipped(width)):
-            return False
-
     if len(short) == 2:
+        for d in short:
+            if abs(d.height - dh) > 1 or d.width > dw + 1 or (d.width < dw - 1 and not d.clipped(width)):
+                return False
         # A divider can restart the pattern. Require consecutive dots and
         # account for any part of an edge dot lost to the trimmed fringe.
-        first, last = short
+        first, last = sorted(short)
         shift = sum(max(0, dw - d.width) / 2 for d in short if d.clipped(width))
         gap = last.center - first.center
         return bool(
@@ -325,8 +320,6 @@ def _continues(train: _Dots, dots: list[_Dot], pitch: float, neighbor: _Dots, ro
             and max(first.center, width - last.center) <= spacing + PITCH_TOLERANCE
         )
 
-    # A single dot must be the only interior position predicted by a long,
-    # regular train continuing across the actual width of the divider.
     dot = short[0]
     # Allow a pixel of raster uncertainty in total. A small ٠ can be a
     # pixel larger in both dimensions and align exactly with the rule.
@@ -334,6 +327,8 @@ def _continues(train: _Dots, dots: list[_Dot], pitch: float, neighbor: _Dots, ro
         return False
     if direct.sum() < max(4, 0.75 * len(steps)):
         return False
+    # Fit the regular run, counting positions lost to text.
+    # Its continuation must predict only this one visible position.
     slots = np.r_[0, np.cumsum(np.maximum(1, np.rint(steps / spacing)))]
     spacing, origin = np.polyfit(slots, centers, 1)
     if np.max(np.abs(centers - (origin + slots * spacing))) > 1:
@@ -349,6 +344,7 @@ def _continues(train: _Dots, dots: list[_Dot], pitch: float, neighbor: _Dots, ro
 
 
 def _has_separator(gray: np.ndarray, row: list[Opening], lines: list[Box]) -> bool:
+    # Printed openings in this row share a top and run from left to right.
     previous = None
     for cell, line in zip(row, lines):
         x, y, right, bottom = cell.box
