@@ -192,8 +192,8 @@ class _Grid:
             gray,
             table_box,
             lines,
-            [(c.row, c.row_end, center(c.box)[1]) for c in cells],
-            [(c.col, c.col_end, center(c.box)[0]) for c in cells],
+            [(c.row, c.row_end, center(c.box)) for c in cells],
+            [(c.col, c.col_end, center(c.box)) for c in cells],
         )
 
     def _complete(self, bottom: int) -> bool:
@@ -215,9 +215,9 @@ class _Grid:
 
     def assign(self, line: Sequence[float]) -> int:
         x0, y0, x1, y1 = line
-        cx, cy = center(line)
-        row = self.horizontal.slot(cy) if self.horizontal else None
-        col = self.vertical.slot(cx) if self.vertical else None
+        point = center(line)
+        row = self.horizontal.slot(point) if self.horizontal else None
+        col = self.vertical.slot(point) if self.vertical else None
         # A vertical rule constrains the column only. Even a reliable column
         # can have much shorter predictions than the rest of the row.
         if row is None:
@@ -305,7 +305,7 @@ def grid_table(
     spans: list[list[tuple[int, int]]] = []
     for r in grid.output_rows:
         ks = grid.starts.get(r, [])
-        rows.append([_join(got.get(k, []), boxes, texts) for k in ks])
+        rows.append([_join(got.get(k, []), boxes, texts, grid.horizontal) for k in ks])
         spans.append([(cells[k].rowspan, cells[k].colspan) for k in ks])
     if all(s == (1, 1) for row in spans for s in row):
         spans = []
@@ -329,9 +329,16 @@ def _alignment(a: Sequence[float], b: Sequence[float]) -> float:
     return overlap / max(ha, hb)
 
 
-def _join(ids: list[int], boxes: Sequence[Sequence[float]], texts: Sequence[str]) -> str:
+def _join(ids: list[int], boxes: Sequence[Sequence[float]], texts: Sequence[str], horizontal: Rules | None) -> str:
     if len(ids) < 2:
         return texts[ids[0]].strip() if ids else ""
+
+    if horizontal and horizontal.rotation:
+        projected = horizontal.rotation.text_boxes([boxes[i] for i in ids])
+        if projected is not None:
+            boxes = projected
+            texts = [texts[i] for i in ids]
+            ids = list(range(len(ids)))
 
     def cy(i: int) -> float:
         return (boxes[i][1] + boxes[i][3]) / 2
