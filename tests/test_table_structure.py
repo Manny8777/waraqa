@@ -255,3 +255,57 @@ def test_vertical_rule_fringes_in_a_narrow_column_are_not_a_separator():
     image[22:94, [22, 58]] = 210
     assert printed_grid(image, BOX).columns[0] == (22, 59)
     assert len(reconcile_cells(cells, image, BOX, lines)) == 6
+
+
+@pytest.mark.parametrize("phase", range(6))
+@pytest.mark.parametrize("text_top", [52, 62])
+def test_sparse_dots_preserve_blank_row_inside_or_outside_text_boxes(phase, text_top):
+    image = drawing(XS, YS)
+    cells = predictions(XS, [20, 55, 95, 160, 240])
+    lines = [(x + 3, y, end - 3, y + 24) for y in (text_top, 110, 183) for x, end in zip(XS, XS[1:])]
+    assert len(reconcile_cells(cells, image, BOX, lines)) == 12
+    image[55, 20 + phase : 420 : 6] = 0
+    assert reconcile_cells(cells, image, BOX, lines) == cells
+
+
+@pytest.mark.parametrize("phase", range(6))
+def test_sparse_dots_with_crossing_letters_need_only_two_openings(phase):
+    xs = [20, 120, 220]
+    box = (20, 20, 220, 240)
+    cells = predictions(xs, [20, 55, 95, 160, 240])
+    lines = [(x + 3, y, x + 97, y + 30) for y in (45, 110, 183) for x in xs[:-1]]
+    image = drawing(xs, YS)
+    for x in xs[:-1]:
+        for offset in (25, 49, 79):
+            image[49:70, x + offset : x + offset + 3] = 0
+    assert len(reconcile_cells(cells, image, box, lines)) == 6
+    image[55, 20 + phase : 220 : 6] = 0
+    assert reconcile_cells(cells, image, box, lines) == cells
+
+
+def test_faint_dotted_rule_with_fractional_pitch():
+    image = drawing(XS, YS)
+    cells = predictions(XS, [20, 55, 95, 160, 240])
+    lines = [(x + 3, y, end - 3, y + 35) for y in (45, 110, 183) for x, end in zip(XS, XS[1:])]
+    for x in np.arange(24, 417, 11.5):
+        image[54:57, int(x) : int(x) + 2] = 232
+    assert reconcile_cells(cells, image, BOX, lines) == cells
+
+
+@pytest.mark.parametrize("control", ["stems", "leader", "dashes", "noise", "different pitch"])
+def test_repeated_text_and_ink_in_one_opening_do_not_prove_a_divider(control):
+    image = drawing(XS, YS)
+    cells = predictions(XS, [20, 55, 95, 160, 240])
+    lines = [(x + 3, y, end - 3, y + 35) for y in (45, 110, 183) for x, end in zip(XS, XS[1:])]
+    for i, (x, end) in enumerate(zip(XS, XS[1:])):
+        if control == "stems":
+            image[49:70, x + 5 : end - 4 : 6] = 0
+        elif control == "leader" and i == 1:
+            image[55, x + 5 : end - 4 : 6] = 0
+        elif control == "dashes":
+            image[55:57, x + 22 : x + 38] = 0
+        elif control == "noise":
+            image[55, [x + 6, x + 14, x + 37, x + 53, x + 57, x + 68]] = 0
+        elif control == "different pitch":
+            image[55, x + 5 : end - 4 : 6 + 4 * (i % 2)] = 0
+    assert len(reconcile_cells(cells, image, BOX, lines)) == 12

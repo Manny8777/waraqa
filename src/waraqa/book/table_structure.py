@@ -19,10 +19,11 @@ Interior = tuple[int, int, int, int]
 
 # Treat even faint traces on 8-bit paper as possible dividers.
 PAPER_TOLERANCE = 6
-# Sparse rules need ink near both ends or enough exposed ink outside text.
 DOTTED_COVERAGE = 0.2
 BROKEN_COVERAGE = 0.25
 SOLID_COVERAGE = 0.6
+# Fractional spacing and antialiasing can shift either edge of a printed dot.
+PITCH_TOLERANCE = 1.5
 
 
 @dataclass(frozen=True)
@@ -166,11 +167,55 @@ def _clear_join(gray: np.ndarray, grid: PrintedGrid, cell: Opening, lines: Seque
     return _crossing_label((interior <= grid.threshold).astype(np.uint8), start, stop, trace)
 
 
-def _has_separator(gray: np.ndarray, cell: Opening, line: Box) -> bool:
-    x, y, right, bottom = cell.box
-    # Ignore a one-pixel fringe of antialiased rule ink on all four sides.
-    pixels = gray[y + 1 : bottom - 1, x + 1 : right - 1]
-    dark = pixels < np.percentile(pixels, 90) - PAPER_TOLERANCE
+def _dotted_lines(dark: np.ndarray) -> list[tuple[int, float]]:
+    """Possible (scanline, pitch) pairs for a sparse rule across one opening."""
+    height, width = dark.shape
+    # Short runs across a scanline can be the stems of an entire line of text.
+    # Measure isolated dots before the text detector's padding hides them.
+    bands = defaultdict(list)
+    for x, y, w, h, _ in cv2.connectedComponentsWithStats(dark.astype(np.uint8))[2][1:]:
+        if h > max(4, height // 18) or w > max(6, height // 12):
+            continue
+        mid = y + (h - 1) // 2
+        for row in range(mid - 1, mid + 2):
+            bands[row].append((x + w / 2, w))
+    found = []
+    for row, dots in bands.items():
+        if len(dots) < 3:
+            continue
+        centers, widths = zip(*sorted(dots))
+        if centers[-1] - centers[0] < width / 2:
+            continue
+        steps = np.diff(centers)
+        pitch = median_low(steps)
+        if pitch > max(16, height / 3) or 2 * median_low(widths) >= pitch:
+            continue
+        # A crossing glyph can absorb a dot. Require a majority of direct
+        # steps and bound the length of any interruption.
+        direct = np.abs(steps - pitch) <= PITCH_TOLERANCE
+        if np.count_nonzero(direct) * 2 > len(steps) and max(steps) <= 3 * pitch + PITCH_TOLERANCE:
+            found.append((row, pitch))
+    return found
+
+
+def _has_separator(gray: np.ndarray, row: list[Opening], lines: list[Box]) -> bool:
+    previous = []
+    for cell, line in zip(row, lines):
+        x, y, right, bottom = cell.box
+        # Ignore a one-pixel fringe of antialiased rule ink on all four sides.
+        pixels = gray[y + 1 : bottom - 1, x + 1 : right - 1]
+        dark = pixels < np.percentile(pixels, 90) - PAPER_TOLERANCE
+        dotted = _dotted_lines(dark)
+        if any(abs(a - b) <= 1 and abs(pa - pb) <= PITCH_TOLERANCE for a, pa in previous for b, pb in dotted):
+            return True
+        if _divider_ink(dark, cell, line):
+            return True
+        previous = dotted
+    return False
+
+
+def _divider_ink(dark: np.ndarray, cell: Opening, line: Box) -> bool:
+    x, y, right, _ = cell.box
     height, width = dark.shape
 
     # A wide text box can hide a dotted rule. Allow a dash gap at each
@@ -178,7 +223,8 @@ def _has_separator(gray: np.ndarray, cell: Opening, line: Box) -> bool:
     edge = min(width // 5, 1 + math.ceil(height / 8))
     spans = dark[:, :edge].any(axis=1) & dark[:, -edge:].any(axis=1)
     # Measure the stroke against the full opening, without counting fringe ink.
-    coverage = dark.sum(axis=1) / (right - x)
+    ink = dark.sum(axis=1)
+    coverage = ink / (right - x)
     if np.any(spans & (coverage >= DOTTED_COVERAGE)) or np.any(coverage > SOLID_COVERAGE):
         return True
 
@@ -188,10 +234,10 @@ def _has_separator(gray: np.ndarray, cell: Opening, line: Box) -> bool:
     left = max(0, math.floor(line[0]) - x)
     end = min(width, math.ceil(line[2]) - x)
     band = slice(max(0, math.floor(line[1]) - y), math.ceil(line[3]) - y)
-    dark[band, left:end] = False
+    ink[band] -= dark[band, left:end].sum(axis=1)
     exposed = np.full(len(dark), width)
     exposed[band] = max(width // 5, width - (end - left))
-    return bool(np.any(dark.sum(axis=1) >= BROKEN_COVERAGE * exposed))
+    return bool(np.any(ink >= BROKEN_COVERAGE * exposed))
 
 
 def _one_band_per_row(gray: np.ndarray, grid: PrintedGrid, lines: Sequence[Box]) -> bool:
@@ -210,7 +256,7 @@ def _one_band_per_row(gray: np.ndarray, grid: PrintedGrid, lines: Sequence[Box])
         overlap = min(b[3] for b in occupied) - max(b[1] for b in occupied)
         if overlap < 0.25 * min(b[3] - b[1] for b in occupied):
             return False
-        if any(_has_separator(gray, c, b) for c, b in zip(row, occupied)):
+        if _has_separator(gray, row, occupied):
             return False
     return True
 
