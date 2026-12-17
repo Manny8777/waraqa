@@ -41,7 +41,7 @@ def get_text(path):
     yield "PDFium", items
     yield "Poppler", subprocess.check_output(["pdftotext", str(path), "-"]).decode().split("\f")[:-1]
     js = Path(__file__).with_name("extract.mjs")
-    yield "PDF.js", json.loads(subprocess.check_output(["node", str(js), str(path)]).decode().splitlines()[-1])
+    yield "PDF.js", json.loads(subprocess.check_output(["node", str(js), str(path)]).splitlines()[-1])
 
 
 def metrics(text):

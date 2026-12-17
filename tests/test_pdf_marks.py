@@ -2,7 +2,7 @@
 
 from dataclasses import replace
 from itertools import product
-from unicodedata import normalize
+from unicodedata import category, normalize
 
 import pikepdf
 import pypdfium2 as pdfium
@@ -50,13 +50,21 @@ def _read(path):
         return page.get_textpage().get_text_bounded(), page.render().to_pil().tobytes()
 
 
+def _copied_lines(text):
+    # A final mark may have a single space as its anchor.
+    return [
+        line[:-1] if line.endswith(" ") and len(line) > 1 and category(line[-2]) == "Mn" else line
+        for line in text.splitlines()
+    ]
+
+
 def test_mupdf_quote_and_final_marks_stay_on_their_own_lines(tmp_path):
     mu = pytest.importorskip("pymupdf")
     texts = ["الكلام الطيب", QUOTE, "ثُمَّ انْطَلِقْ", "قَالَ رَسُولُ الله - عَلَيهِ السَّلَامُ", "سَلَامٌ عَلَيْكُمْ"]
     page = _page(tmp_path, *texts)
     with mu.open(_export(tmp_path, page)) as doc:
         p = doc[0]
-        assert [s.rstrip(" ") for s in p.get_text().splitlines()] == texts
+        assert _copied_lines(p.get_text()) == texts
         hits = p.search_for(QUOTE)
         x, y, end, bottom = page.lines[1].box
         assert hits and all(x <= r.x0 <= r.x1 <= end + 0.1 and y <= r.y0 <= r.y1 <= bottom for r in hits)
@@ -75,7 +83,7 @@ def test_marked_text_survives_reexport_without_duplicate_or_visible_ink(tmp_path
     for path in [first, second]:
         text, image = _read(path)
         assert image == source[1]
-        assert [normalize("NFC", s.rstrip(" ")) for s in text.splitlines()] == [
+        assert [normalize("NFC", s) for s in _copied_lines(text)] == [
             *source[0].splitlines(),
             *(normalize("NFC", t) for t in texts),
         ]
@@ -106,6 +114,10 @@ def test_rotated_marks_keep_the_fixed_width_font(tmp_path, pdf_rotation, rotatio
         "بَابٌ\u200f كِتَابٌ",
         "قَالَ 😀",
         "َِّْ",
+        "ܒܲܝܬܵܐ",
+        "تِلْمِيذٌ -  عَامًا",
+        "تِلْمِيذٌ  - عَامًا",
+        "جَمِيلٌ          جِدًّا",
         "ك" + "َ" * 8 + "تاب",
     ],
 )
@@ -117,7 +129,7 @@ def test_plain_and_unsupported_lines_keep_their_visual_text(tmp_path, text):
         assert set(pdf.pages[0].Resources.Font.keys()) == {"/FGL"}
 
 
-def test_large_mark_overlap_does_not_split_words_in_poppler(tmp_path):
+def test_half_em_mark_overlap_falls_back_to_fixed_width_font(tmp_path):
     text = "كِتَابٌ وَمُجَلَّدٌ ١٢٣٤٥٦"
     for pitch, expected in [(7, "/FVW"), (12, "/FGL")]:
         page = _page(tmp_path, text, pitch=pitch)
@@ -141,6 +153,41 @@ def test_pdfium_selects_each_digit_once_inside_marked_line(tmp_path):
 
 def test_mupdf_keeps_quranic_marks_and_spaced_hyphen_in_reading_order(tmp_path):
     mu = pytest.importorskip("pymupdf")
-    texts = ["مقدمة", "سَبِيلِ ٱللَّهِ - لَهُ عِلْمٌ", "وَزِدْنِي عِلْمًاۖ", "كَلِمَةٌ - أُخْرَى"]
+    texts = ["مقدمة", "٢- بَابُ الصَّلَاةِ", "سَبِيلِ ٱللَّهِ - لَهُ عِلْمٌ", "وَزِدْنِي عِلْمًاۖ", "كَلِمَةٌ - أُخْرَى"]
     with mu.open(_export(tmp_path, _page(tmp_path, *texts))) as pdf:
-        assert [s.rstrip(" ") for s in pdf[0].get_text().splitlines()] == texts
+        assert _copied_lines(pdf[0].get_text()) == texts
+
+
+def test_pdfium_keeps_first_letter_on_sparse_page(tmp_path):
+    page = _page(tmp_path, "مقدمة", "قَالَ", pitch=5)
+    with pdfium.PdfDocument(_export(tmp_path, page)) as doc:
+        text = doc[0].get_textpage()
+        assert _copied_lines(text.get_text_bounded()) == ["مقدمة", "قَالَ"]
+        assert text.search("قَالَ").get_next() is not None
+
+
+def test_pdfium_selection_excludes_following_spaced_hyphen(tmp_path):
+    page = _page(tmp_path, "مقدمة", "كِتَابٌ - بَابٌ")
+    with pdfium.PdfDocument(_export(tmp_path, page)) as doc:
+        text = doc[0].get_textpage()
+        start, count = text.search("كِتَابٌ").get_next()
+        rects = [text.get_rect(i) for i in range(text.count_rects(start, count))]
+        left, bottom, right, top = zip(*rects)
+        assert text.get_text_bounded(min(left), min(bottom), max(right), max(top)).strip() == "كِتَابٌ"
+
+
+def test_pdfium_preserves_short_marked_cells_across_columns(tmp_path):
+    rows = [
+        ["الاسْمُ", "العُمْرُ", "البَلَدُ"],
+        ["مُحَمَّدٌ", "٣٠", "مَكَّةُ"],
+        ["عَلِيٌّ", "٢٥", "المَدِينَةُ"],
+    ]
+    lines = []
+    for row, cells in enumerate(rows):
+        y = 60 + 45 * row
+        for right, word in zip((700, 480, 260), cells, strict=True):
+            lines.append(Line((right - 7 * len(word), y, right, y + 40), word, visual_label(word)))
+    page = replace(_page(tmp_path), lines=lines)
+    with pdfium.PdfDocument(_export(tmp_path, page)) as doc:
+        text = doc[0].get_textpage().get_text_bounded()
+        assert _copied_lines(normalize("NFC", text)) == [normalize("NFC", " ".join(row)) for row in rows]
