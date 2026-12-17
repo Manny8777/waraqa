@@ -63,12 +63,11 @@ def test_return_a_whole_agreeing_reading_from_a_framed_crop(value, base):
     assert np.array_equal(image, prior)
 
 
-@pytest.mark.parametrize("alternative", ["٥٬٢", "٥،٢", "٥,٢", "5.2", "٥.٢", "٥٣", "٢٥", "٢٫٥", "٥ر٢", "٥ ٫ ٣", "-٥٫٢"])
+@pytest.mark.parametrize("alternative", ["٥٬٢", "٥،٢", "٥,٢", "5.2", "٥.٢", "٥٣", "٢٥", "٢٫٥", "٥ ٫ ٣", "-٥٫٢"])
 def test_do_not_override_conflicting_readings(alternative):
     good = read("٥٫٢")
     assert retry("٥٢", [good, good, read(alternative)]) is None
-    if alternative != "٥ر٢":
-        assert retry(alternative, [good] * 3) is None
+    assert retry(alternative, [good] * 3) is None
 
 
 @pytest.mark.parametrize("visual", ["٥ر٢", "٥ ر٢", "٥ر ٢", "٥ ر ٢", " ٥ر٢ ", "٥\tر\u00a0٢", "٠ ر٥"])
@@ -90,13 +89,17 @@ def test_letter_must_fall_between_digits_and_match_the_component_count(visual):
     assert retry("٥٢", [good, good, alternative]) == good
 
 
-def test_letter_in_a_longer_number_matches_only_the_full_glyph_count():
+@pytest.mark.parametrize(
+    "visual,reason", [("٥ ر٢", "accepted"), ("١٥ ر٢", "other letter"), ("٥ر٥a", "other letter"), ("٥رa٥", "accepted")]
+)
+def test_letter_in_a_longer_number_requires_printed_order_and_full_glyph_count(visual, reason):
     image = token()
     image[18:35, 4:14] = 14
     good = read("١٥٫٢")
-    for visual, expected in [("٥ ر٢", good), ("١٥ ر٢", None)]:
-        alternative = Recognition(logical_from_visual(visual), visual, 0.95)
-        assert retry("", [good, good, alternative], image) == expected
+    alternative = Recognition(logical_from_visual(visual), visual, 0.95)
+    result = next(decisions(Reader([good, good, alternative]), [image], [read("")]))
+    assert result.reason == reason
+    assert result.reading == (good if reason == "accepted" else None)
 
 
 @pytest.mark.parametrize("visual", ["٥٬ ٠", "٥ ٬٠", "٥, .", "٥، .", "٥,و .", "٥ . ٠", "٥؍٠"])
@@ -277,6 +280,31 @@ def test_exact_logical_values_and_visuals_survive_the_page_and_table_export():
     assert page.assets[0].cells == [[v] for v in values]
     table = next(b for b in export.blocks(BookRenderer().render([page])) if b.kind == "table")
     assert table.rows == [[v] for v in values]
+
+
+@pytest.mark.parametrize("alternative,value", [("٥ ر٢", "٥٢"), ("", "٥٫٢")])
+def test_decimal_retries_keep_recovered_dashes_with_their_original_peers(alternative, value):
+    gray = np.full((200, 540), 221, np.uint8)
+    for x in range(20, 521, 100):
+        gray[19:182, x - 1 : x + 2] = 5
+    for y in (20, 100, 180):
+        gray[y - 1 : y + 2, 19:522] = 5
+    for x in (60, 460):
+        gray[47:76, x : x + 4] = 12
+    for x in (158, 258, 358):
+        gray[60:62, x : x + 24] = 10
+    gray[105:175, 23:117] = token()[:, 3:-3]
+    image = Image.fromarray(gray)
+    boxes = [(38, 26, 100, 78), (438, 46, 500, 98), (38, 114, 98, 157)]
+    region = Region("table", (20, 20, 520, 180), 0.98)
+    reader = Reader([read(t) for t in ["٩", "٨", "٥٢", "٥٫٢", "٥٫٢", alternative, "-", "-", "-"]])
+    models = SimpleNamespace(reader=reader, english=None, layout=SimpleNamespace(detect=lambda im: [region]))
+    found = detect(models, image, boxes=boxes)
+    page = build_page("p", image, found, SimpleNamespace(pairs=lambda *args: [])).page
+    assert [line.text for line in page.lines] == ["٩", "٨", value, "-", "-", "-"]
+    rows = [["٨", "-", "-", "-", "٩"], ["", "", "", "", value]]
+    assert page.assets[0].cells == rows
+    assert next(b for b in export.blocks(BookRenderer().render([page])) if b.kind == "table").rows == rows
 
 
 def test_nested_prose_does_not_inherit_decimal_retry_from_outer_table():

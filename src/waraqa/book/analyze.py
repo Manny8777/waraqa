@@ -382,6 +382,7 @@ def _table_readings(
             indices.append(i)
     attempts = decimals.decisions(reader, [crops[i] for i in indices], [reads[i] for i in indices])
     replacements = {i: d.reading for i, d in zip(indices, attempts, strict=True) if d.reading}
+    # Use the original readings so a decimal retry cannot supply evidence for a dash.
     additions = [
         (mark, r)
         for mark, r in read_dashes(reader, gray, tables, det.boxes, det.texts)

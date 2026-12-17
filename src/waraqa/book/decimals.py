@@ -15,7 +15,7 @@ DECIMAL = re.compile(r"[٠-٩]+٫[٠-٩]+")
 HAS_DECIMAL = re.compile(r"\d٫\d")
 # A dot can be a misread zero, even in a reading of just two dots.
 PUNCTUATION = re.compile(r"[()\[\]{}|+±−%٪–—,،٬؍-]|\d\.\d")
-ALTERNATIVE = re.compile(r"\d[^\d\s٫]\d")
+ALTERNATIVE = re.compile(r"\d[^\d٫]\d")
 MARGINS = ((0.2, 0.4), (1, 1), (1, 0.25))
 RULE_COVERAGE = 0.8
 # Blurred commas and thousands marks can fool all three views.
@@ -206,7 +206,7 @@ def _choose(c: _Candidate, base: Recognition, probes: list[Recognition]) -> Deci
         if HAS_DECIMAL.search(compact) and compact != best.text:
             return Decision("other decimal", density=c.density)
     # A border in the original crop can itself produce a confident letter.
-    if any(conf >= 0.9 and len(text) == c.count and ALTERNATIVE.search(text) for text, conf in readings[1:]):
+    if any(conf >= 0.9 and len(compact) == c.count and ALTERNATIVE.search(compact) for compact, conf in readings[1:]):
         return Decision("other letter", density=c.density)
     return Decision("accepted", best, c.density)
 
