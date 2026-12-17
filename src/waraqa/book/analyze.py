@@ -17,8 +17,8 @@ import numpy as np
 from PIL import Image
 
 from ..alphabet import ARABIC_WORD_RE, strip_diacritics
-from ..ocr import Waraqa, flatten_alpha, to_luma_image
-from . import rules
+from ..ocr import Recognition, Waraqa, flatten_alpha, to_luma_image
+from . import decimals, rules
 from .couplets import CoupletModel
 from .english import EnglishReader, looks_english, maybe_english
 from .footnotes import apply_separator_rule
@@ -193,29 +193,12 @@ def detect(models: Models, gray: Image.Image, boxes: list[Box] | None = None) ->
     if boxes is None:
         boxes = models.lines.detect(pixels)
     regions = models.layout.detect(gray.convert("RGB"))
-    texts, visuals, english = _read(models, pixels, boxes)
-    det = Detections(boxes, texts, visuals, english, regions)
+    crops = [line_crop(pixels, b, neighbors=boxes) for b in boxes]
+    reads = models.reader.recognize(crops, crop=False, split=False) if crops else []
+    det = _read(models, boxes, regions, crops, reads)
     if not any(r.label == "table" and r.score >= ASSET_MIN_SCORE for r in regions):
         return det
-    kept, texty = _filtered_regions(det, pixels)
-    tables = [_asset_box(r) for r in _asset_regions(kept) if r.label == "table"]
-    additions = [
-        (mark, r)
-        for mark, r in read_dashes(models.reader, pixels, tables, boxes, texts)
-        if _hint(mark.box, kept) == Role.TABLE
-    ]
-    if not additions:
-        return det
-    updated = Detections(
-        boxes + [mark.box for mark, _ in additions],
-        texts + [r.text for _, r in additions],
-        visuals + [r.visual for _, r in additions],
-        english,
-        regions,
-        marks={i: mark for i, (mark, _) in enumerate(additions, len(boxes))},
-    )
-    # A new non-word line can change which pictures count as prose.
-    return updated if _filtered_regions(updated, pixels) == (kept, texty) else det
+    return _table_readings(models.reader, pixels, det, crops, reads)
 
 
 def build_page(
@@ -357,9 +340,9 @@ def _couplets(
     return [] if rules.is_verse(pairs, texts) is False else pairs
 
 
-def _read(models: Models, gray: np.ndarray, boxes: list[Box]) -> tuple[list[str], list[str], set[int]]:
-    crops = [line_crop(gray, b, neighbors=boxes) for b in boxes]
-    reads = models.reader.recognize(crops, crop=False, split=False) if crops else []
+def _read(
+    models: Models, boxes: list[Box], regions: list[Region], crops: list[np.ndarray], reads: list[Recognition]
+) -> Detections:
     texts = [r.text for r in reads]
     visuals = [r.visual for r in reads]
     english: set[int] = set()
@@ -376,7 +359,49 @@ def _read(models: Models, gray: np.ndarray, boxes: list[Box]) -> tuple[list[str]
                 elif looks_english(text) and confidence >= max(0.78, r.confidence + 0.15):
                     texts[i] = visuals[i] = text
                     english.add(i)
-    return texts, visuals, english
+    return Detections(boxes, texts, visuals, english, regions)
+
+
+def _table_readings(
+    reader: Waraqa,
+    gray: np.ndarray,
+    det: Detections,
+    crops: list[np.ndarray],
+    reads: list[Recognition],
+) -> Detections:
+    kept, texty = _filtered_regions(det, gray)
+    tables = [_asset_box(r) for r in _asset_regions(kept) if r.label == "table"]
+    if not tables:
+        return det
+    indices = []
+    for i, b in enumerate(det.boxes):
+        if i in det.english or _hint(b, kept) != Role.TABLE:
+            continue
+        owners = [t for t in tables if contains_center(t, b)]
+        if len(owners) == 1 and contains_center(owners[0], tuple(map(round, b))):
+            indices.append(i)
+    attempts = decimals.decisions(reader, [crops[i] for i in indices], [reads[i] for i in indices])
+    replacements = {i: d.reading for i, d in zip(indices, attempts, strict=True) if d.reading}
+    # Use the original readings so a decimal retry cannot supply evidence for a dash.
+    additions = [
+        (mark, r)
+        for mark, r in read_dashes(reader, gray, tables, det.boxes, det.texts)
+        if _hint(mark.box, kept) == Role.TABLE
+    ]
+    if not replacements and not additions:
+        return det
+    updated = Detections(
+        det.boxes + [mark.box for mark, _ in additions],
+        det.texts + [r.text for _, r in additions],
+        det.visuals + [r.visual for _, r in additions],
+        det.english,
+        det.regions,
+        marks={i: mark for i, (mark, _) in enumerate(additions, len(det.boxes))},
+    )
+    for i, r in replacements.items():
+        updated.texts[i], updated.visuals[i] = r.text, r.visual
+    # Text coverage and prose filters can change after recognition.
+    return updated if _filtered_regions(updated, gray) == (kept, texty) else det
 
 
 def _hint(box: Box, regions: list[Region]) -> Role:
