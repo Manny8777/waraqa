@@ -99,7 +99,7 @@ class Detections:
     visuals: list[str]
     english: set[int]
     regions: list[Region]
-    marks: dict[int, TableMark] = field(default_factory=dict)
+    marks: dict[int, TableMark] = field(default_factory=dict)  # keyed by page line index
 
 
 def analyze_page(models: Models, name: str, image: Image.Image, source: Source | None = None) -> AnalyzedPage:
@@ -565,7 +565,7 @@ def _assets(
                 asset.cells = found.rows
                 asset.spans = [[list(s) for s in row] for row in found.spans]
             else:
-                recovered = local_marks(marks, asset.box, inside) if marks else None
+                recovered = local_marks(marks, inside) if marks else None
                 asset.cells = table_cells(line_boxes, line_texts, marks=recovered)
         assets.append(asset)
     return assets, crops

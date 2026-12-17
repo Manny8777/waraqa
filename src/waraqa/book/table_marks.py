@@ -16,6 +16,8 @@ from .table_rules import MIN_CONTRAST
 from .table_structure import Opening, printed_grid
 from .tables import TableMark
 
+DASHES = ("-", "–", "—")
+
 
 def _peer_band(gray: np.ndarray, cell: Opening, threshold: float, text: str) -> tuple[float, float, bool] | None:
     x, y, right, bottom = cell.box
@@ -90,8 +92,11 @@ def dash_candidates(
                 hits = [i for i in nearby if contains_center(cell.box, boxes[i])]
                 if not hits:
                     empty.append(cell)
-                elif len(hits) == 1 and texts[hits[0]].strip():
-                    peers.append((cell, hits[0]))
+                elif len(hits) == 1:
+                    # A detected dash occupies its cell but has no text baseline.
+                    text = texts[hits[0]].strip()
+                    if text and text not in DASHES:
+                        peers.append((cell, hits[0]))
             if len(peers) < 2:
                 continue
             typical = median(boxes[i][3] - boxes[i][1] for _, i in peers)
@@ -121,10 +126,10 @@ def dash_candidates(
                     continue
                 x, y, right, end = cell.box
                 local = b[0] - x, b[1] - y, b[2] - x, b[3] - y
-                edges = tuple(
+                bordering = tuple(
                     dividers[i] for i in (cell.col - 1, cell.col + cell.colspan - 1) if 0 <= i < len(dividers)
                 )
-                yield TableMark(b, table, tuple(bands), edges), line_crop(gray[y:end, x:right], local)
+                yield TableMark(b, tuple(bands), bordering), line_crop(gray[y:end, x:right], local)
 
 
 def read_dashes(
@@ -135,17 +140,15 @@ def read_dashes(
         return []
     readings = reader.recognize([crop for _, crop in candidates], crop=False, split=False)
     return [
-        (mark, r)
-        for (mark, _), r in zip(candidates, readings, strict=True)
-        if r.text in ("-", "–", "—") and r.confidence >= 0.4
+        (mark, r) for (mark, _), r in zip(candidates, readings, strict=True) if r.text in DASHES and r.confidence >= 0.4
     ]
 
 
-def local_marks(marks: dict[int, TableMark], table: Box, inside: list[int]) -> dict[int, TableMark]:
+def local_marks(marks: dict[int, TableMark], inside: list[int]) -> dict[int, TableMark]:
     """Convert page line IDs to the table-local IDs used for geometric fallback."""
     local = {i: j for j, i in enumerate(inside)}
     return {
         local[i]: replace(mark, peers=tuple(local[p] for p in mark.peers if p in local))
         for i, mark in marks.items()
-        if mark.table == table and i in local
+        if i in local
     }
