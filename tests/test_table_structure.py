@@ -308,6 +308,38 @@ def test_faint_dotted_rule_with_fractional_pitch(xs, pitch, dot_width, phases):
         assert reconcile_cells(cells, ruled, BOX, lines) == cells, phase
 
 
+@pytest.mark.parametrize("divider, end, phase, speck", [(50, 420, 0, 201), (390, 420, 6.5, 207), (50, 140, 4, 90)])
+def test_dots_above_or_below_a_rule_do_not_shift_its_pattern(divider, end, phase, speck):
+    xs = [20, divider, end]
+    image = drawing(xs, YS)
+    box = (20, 20, end, 240)
+    cells = predictions(xs, [20, 55, 95, 160, 240])
+    lines = [(x + 3, y, r - 3, y + 35) for y in (45, 110, 183) for x, r in zip(xs, xs[1:])]
+    for x in np.arange(20 + phase, end, 14.5):
+        stripe = image[54:57, int(x) : int(x) + 2]
+        np.minimum(stripe, 232, out=stripe)
+    for y in (53, 57):
+        # The dot on an Arabic letter can sit two scanlines from the rule.
+        labeled = image.copy()
+        labeled[y : y + 2, speck : speck + 2] = 0
+        assert printed_grid(labeled, box) is not None
+        assert reconcile_cells(cells, labeled, box, lines) == cells
+
+
+def test_fractional_spacing_survives_dots_absorbed_by_a_label():
+    xs = [20, 50, 420]
+    image = drawing(xs, YS)
+    cells = predictions(xs, [20, 55, 95, 160, 240])
+    lines = [(x + 3, y, end - 3, y + 35) for y in (45, 110, 183) for x, end in zip(xs, xs[1:])]
+    for x in np.arange(20, 420, 14.5):
+        stripe = image[54:57, int(x) : int(x) + 2]
+        np.minimum(stripe, 232, out=stripe)
+    # Two strokes touch the rule, leaving 44 pixels between isolated dots.
+    image[57:68, [223, 237]] = 0
+    assert printed_grid(image, BOX) is not None
+    assert reconcile_cells(cells, image, BOX, lines) == cells
+
+
 @pytest.mark.parametrize(
     "dots, keep",
     [

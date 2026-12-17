@@ -249,15 +249,20 @@ def _dotted_lines(dark: np.ndarray, left: int) -> _Dots:
         limit = 3 * pitch + PITCH_TOLERANCE
         gaps = steps[steps > limit]
         if gaps.size:
-            # Across a label, the dots must resume on the same pitch.
-            if np.any(np.abs(gaps - np.rint(gaps / pitch) * pitch) > PITCH_TOLERANCE):
+            # Use the fractional spacing across a label. Repeating the
+            # rounded pitch compounds its error over several missing dots.
+            spacing = steps[direct].mean()
+            if np.any(np.abs(gaps - np.rint(gaps / spacing) * spacing) > PITCH_TOLERANCE):
                 continue
             # Retain both ends of each gap even when dots straddle scanlines.
             ink = np.flatnonzero(dark[row]) + 0.5
             support = np.union1d(centers, ink.clip(centers[0], centers[-1]))
             if np.diff(support).max() > limit:
                 continue
-        found[row, pitch] = dots
+        # Overlapping bands can verify the same rule. Prefer its own band
+        # when fitting the pattern, so nearby letter dots cannot shift it.
+        if dots is bands[row] or (row, pitch) not in found:
+            found[row, pitch] = dots
     return _Dots(left, labels, bands, found)
 
 
