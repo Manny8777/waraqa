@@ -291,6 +291,7 @@ def test_sparse_dots_with_crossing_letters_need_only_two_openings(phase):
         ([20, 50, 420], 14.5, 2, np.arange(0, 14.5, 0.5)),
         ([20, 390, 420], 14.5, 2, np.arange(0, 14.5, 0.5)),
         ([20, 48, 420], 15.8, 3, [1]),  # Two dots, one clipped to a pixel.
+        ([20, 56, 420], 15.8, 3, [1]),  # Three dots clipped at both ends.
         ([20, 60, 420], 14.5, 3, [8.5]),  # Three dots with the last one clipped.
     ],
 )
@@ -338,6 +339,33 @@ def test_fractional_spacing_survives_dots_absorbed_by_a_label():
     image[57:68, [223, 237]] = 0
     assert printed_grid(image, BOX) is not None
     assert reconcile_cells(cells, image, BOX, lines) == cells
+
+
+def test_an_edge_speck_does_not_complete_a_train_of_taller_dots():
+    xs = [20, 70, 120]
+    image = drawing(xs, YS)
+    cells = predictions(xs, [20, 55, 95, 160, 240])
+    lines = [(x + 3, y, x + 47, y + 35) for y in (45, 110, 183) for x in xs[:-1]]
+    for left in (23, 73):
+        image[55, left] = 232
+        image[54:58, left + 13 : left + 17] = 232
+        image[54:58, left + 30 : left + 34] = 232
+    assert len(reconcile_cells(cells, image, (20, 20, 120, 240), lines)) == 6
+
+
+@pytest.mark.parametrize("pitch, keep", [(18, True), (20, False)])
+def test_a_single_wide_dot_cannot_give_a_run_two_pitches(pitch, keep):
+    xs = [20, 62, 420]
+    image = drawing(xs, YS)
+    cells = predictions(xs, [20, 55, 95, 160, 240])
+    lines = [(x + 3, y, end - 3, y + 35) for y in (45, 110, 183) for x, end in zip(xs, xs[1:])]
+    # The two edge marks are one pixel wide. Only the middle dot is five.
+    image[54:57, [23, 59]] = 232
+    image[54:57, 39:44] = 232
+    for x in range(70, 417, pitch):
+        image[54:57, x : x + 2] = 232
+    assert printed_grid(image, BOX) is not None
+    assert len(reconcile_cells(cells, image, BOX, lines)) == (8 if keep else 6)
 
 
 @pytest.mark.parametrize(

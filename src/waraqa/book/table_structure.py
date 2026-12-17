@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from collections import defaultdict
-from collections.abc import Iterable, Iterator, Sequence
+from collections.abc import Sequence
 from dataclasses import dataclass
 from statistics import median_low
 from typing import NamedTuple
@@ -187,25 +187,19 @@ class _Dots:
     lines: dict[tuple[int, float], list[_Dot]]
 
 
-def _dot_runs(bands: Iterable[list[_Dot]], width: int) -> Iterator[tuple[list[_Dot], list[float]]]:
-    for dots in bands:
-        if len(dots) < 3:
-            continue
-        dots.sort()
-        centers = [d.center for d in dots]
-        yield dots, centers
-
-        # Trimming can leave just one pixel of an end dot. Also test the
-        # spacing inferred from the whole dots, using the same full run.
-        if dots[0].clipped(width) or dots[-1].clipped(width):
-            typical = median_low([d.width for d in dots[1:-1]])
-            adjusted = centers.copy()
-            for i, sign in ((0, -1), (-1, 1)):
-                dot = dots[i]
-                if dot.clipped(width) and dot.width < typical:
-                    adjusted[i] += sign * (typical - dot.width) / 2
-            if adjusted != centers:
-                yield dots, adjusted
+def _measure_dots(dots: list[_Dot], width: int) -> tuple[list[float], int]:
+    centers = [d.center for d in dots]
+    # An edge can clip a dot horizontally, never vertically. Estimate the
+    # lost width once per run, without letting a single wide dot set it.
+    typical = median_low([d.width for d in dots])
+    if not (dots[0].clipped(width) or dots[-1].clipped(width)):
+        return centers, typical
+    height = median_low([d.height for d in dots[1:-1]])
+    for i, sign in ((0, -1), (-1, 1)):
+        dot = dots[i]
+        if dot.clipped(width) and dot.width < typical and abs(dot.height - height) <= 1:
+            centers[i] += sign * (typical - dot.width) / 2
+    return centers, median_low([d.width for d in dots[1:-1]])
 
 
 def _dotted_lines(dark: np.ndarray, left: int) -> _Dots:
@@ -223,13 +217,17 @@ def _dotted_lines(dark: np.ndarray, left: int) -> _Dots:
         for row in range(mid - 1, mid + 2):
             bands[row].append(dot)
     found = {}
-    for dots, centers in _dot_runs(bands.values(), width):
+    for band, group in bands.items():
+        if len(group) < 3:
+            continue
+        dots = sorted(group)
+        centers, dot_width = _measure_dots(dots, width)
         span = centers[-1] - centers[0]
         if span < width / 2:
             continue
         steps = np.diff(centers)
         pitch = median_low(steps)
-        if pitch > max(16, height / 3) or 2 * median_low([d.width for d in dots]) >= pitch:
+        if pitch > max(16, height / 3) or 2 * dot_width >= pitch:
             continue
         row = median_low([d.mid for d in dots])
         # Dots by the divider can touch the top or bottom of a label.
@@ -261,7 +259,7 @@ def _dotted_lines(dark: np.ndarray, left: int) -> _Dots:
                 continue
         # Overlapping bands can verify the same rule. Prefer its own band
         # when fitting the pattern, so nearby letter dots cannot shift it.
-        if dots is bands[row] or (row, pitch) not in found:
+        if band == row or (row, pitch) not in found:
             found[row, pitch] = dots
     return _Dots(left, labels, bands, found)
 
