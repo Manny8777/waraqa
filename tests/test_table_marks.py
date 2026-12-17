@@ -341,6 +341,21 @@ def test_a_surviving_detected_dash_can_anchor_a_peerless_mark():
     assert table_cells(boxes, ["—", "١", "٢", "-"], marks=marks) == [["-", "—"], ["٢", "١"]]
 
 
+@pytest.mark.parametrize("occupied", [True, False])
+def test_a_mark_without_peers_prefers_a_free_slot_then_the_closer_in_band_row(occupied):
+    from waraqa.book.tables import TableMark, table_cells
+
+    boxes = [(30, 26, 50, 42), (30, 48, 50, 64)]
+    texts = ["—", "–"]
+    if occupied:
+        # A value below the printed band was grouped with the second detection.
+        boxes.append((88, 55, 104, 71))
+        texts.append("١")
+    mark = TableMark((90, 45, 102, 53), (), (70,), (22, 59))
+    rows = table_cells([*boxes, mark.box], [*texts, "-"], marks={len(boxes): mark})
+    assert rows == ([["-", "—"], ["١", "–"]] if occupied else [["", "—"], ["-", "–"]])
+
+
 def test_separate_bands_surround_a_populated_row_without_changing_its_values():
     from waraqa.book.tables import TableMark, table_cells
 
