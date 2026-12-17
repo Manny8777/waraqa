@@ -343,6 +343,22 @@ def test_repeated_text_and_ink_in_one_opening_do_not_prove_a_divider(control):
     assert len(reconcile_cells(cells, image, BOX, lines)) == 12
 
 
+@pytest.mark.parametrize("left_y", [54, 55])
+def test_staggered_dots_cannot_hide_a_long_blank_gap_on_the_median_scanline(left_y):
+    xs = [20, 120, 220, 320, 420]
+    image = drawing(xs, YS)
+    cells = predictions(xs, [20, 55, 95, 160, 240])
+    lines = [(x + 3, y, x + 97, y + 35) for y in (45, 110, 183) for x in xs[:-1]]
+    for x in xs[:-1]:
+        image[left_y, x + 5 : x + 29 : 6] = 0
+        image[55, x + 29] = 0
+        image[56, x + 65 : x + 95 : 6] = 0
+    assert len(reconcile_cells(cells, image, BOX, lines)) == 12
+    for x in xs[:-1]:
+        image[55, x + 35 : x + 65 : 6] = 0
+    assert reconcile_cells(cells, image, BOX, lines) == cells
+
+
 @pytest.mark.parametrize("right", [True, False])
 @pytest.mark.parametrize("top", [43, 56])
 def test_edge_aligned_labels_can_touch_the_last_dots_of_a_rule(right, top):

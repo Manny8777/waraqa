@@ -213,7 +213,10 @@ def _dotted_lines(dark: np.ndarray) -> set[tuple[int, float]]:
             # Across a label, the dots must resume on the same pitch.
             if np.any(np.abs(gaps - np.rint(gaps / pitch) * pitch) > PITCH_TOLERANCE):
                 continue
-            if np.diff(np.flatnonzero(dark[row])).max(initial=0) > limit:
+            # Retain both ends of each gap even when dots straddle scanlines.
+            ink = np.flatnonzero(dark[row]) + 0.5
+            support = np.union1d(centers, ink.clip(centers[0], centers[-1]))
+            if np.diff(support).max() > limit:
                 continue
         found.add((row, pitch))
     return found
