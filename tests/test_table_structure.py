@@ -318,6 +318,7 @@ def test_faint_dotted_rule_with_fractional_pitch(xs, pitch, dot_width, phases):
         ([(34, 56, 2, 3)], False),
         ([(34, 55, 1, 1)], False),
         ([(33, 54, 4, 4)], False),
+        ([(33, 53, 3, 4)], False),  # A centered Amiri Bold ٠ beside 2 × 3 dots.
         ([(26, 48, 2, 14), (34, 54, 2, 3)], False),  # ١٠ beside a dotted leader.
         ([(27, 54, 2, 3), (34, 54, 2, 3)], False),
         ([(28, 54, 2, 3), (43, 54, 2, 3), (35, 56, 1, 1)], False),

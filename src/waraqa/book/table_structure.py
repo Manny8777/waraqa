@@ -321,7 +321,11 @@ def _continues(train: _Dots, dots: list[_Dot], pitch: float, neighbor: _Dots, ro
     # A single dot must be the only interior position predicted by a long,
     # regular train continuing across the actual width of the divider.
     dot = short[0]
-    if dot.clipped(width) or direct.sum() < max(4, 0.75 * len(steps)):
+    # Allow a pixel of raster uncertainty in total. A small ٠ can be a
+    # pixel larger in both dimensions and align exactly with the rule.
+    if dot.clipped(width) or abs(dot.width - dw) + abs(dot.height - dh) > 1:
+        return False
+    if direct.sum() < max(4, 0.75 * len(steps)):
         return False
     if np.max(np.abs(centers - (origin + slots * spacing))) > 1:
         return False
