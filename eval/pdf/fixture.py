@@ -11,6 +11,10 @@ from waraqa.book.page import Source
 from waraqa.book.searchable_pdf import write_searchable_pdf
 
 PHRASE = "قَالَ عَبْدُ اللهِ الْفَاكِهِيُّ"
+STACKED = "عَليٌّ البَابَ ثُمَّ"
+DOUBLE_SPACE = "صَاحِبُ  الكِتَابِ"
+PLAIN_SPACE = "ذهب زيدٌ اليوم إلى البيت"
+ISOLATED_MARK = "عليه َ السلام"
 NUMBERS = "٤٧٨٣ ، ٥٦٣٩ ، ٥٩٧٩ ، ٦٣٦٥"
 QUOTE = "شَاةً والداً، فَأَنْتَجَ هذَانِ وَوَلَّدَ هَذَا، فَكانَ لِهذَا وَادٍ مِنَ الإِبلِ"
 LINES = [
@@ -19,8 +23,12 @@ LINES = [
     "ذَهَبَ عُمَرُ إِلَى الْمَدْرَسَةِ صَبَاحًا.",
     "هَذَا كِتَابٌ - وَهَذَا قَلَمٌ.",
     "قَالَ زَيْدٌ وَعُثْمَانَ، ثُمَّ خَرَجَا.",
-    "فَتَحَ عَليٌّ البَابَ ثُمَّ رَجَعَ إلى بَيْتِهِ.",
-    "صَاحِبُ  الكِتَابِ",
+    f"فَتَحَ {STACKED} رَجَعَ إلى بَيْتِهِ.",
+    DOUBLE_SPACE,
+    PLAIN_SPACE,
+    ISOLATED_MARK,
+    "٢- بَابُ الصَّلَاةِ",
+    "قَالَ - - عَبْدُ",
     "[عُثْمَانُ بْنُ سُلَيْمَانَ السُّوَيْفِيُّ]",
     "«قَالَ عَبْدُ اللهِ»",
     NUMBERS,
@@ -52,16 +60,23 @@ def generate(directory, font_path):
 
 
 def check(directory):
-    from eval.pdf.compare import get_text, normalize
     from waraqa.alphabet import strip_diacritics
 
+    if __package__:
+        from .compare import get_text, normalize
+    else:
+        from compare import get_text, normalize
+
     for reader, (text,) in get_text(directory / "searchable.pdf"):
-        if normalize(PHRASE) not in normalize(text) or normalize("عَليٌّ البَابَ ثُمَّ") not in normalize(text):
+        copied = normalize(text)
+        if normalize(PHRASE) not in copied or normalize(STACKED) not in copied:
             raise SystemExit(f"{reader} did not recover the marked words")
         if reader in ("MuPDF", "PDF.js") and QUOTE not in text:
             raise SystemExit(f"{reader} did not recover the literal quotation")
-        if "صاحب الكتاب" not in strip_diacritics(normalize(text)):
+        if strip_diacritics(normalize(DOUBLE_SPACE)) not in strip_diacritics(copied):
             raise SystemExit(f"{reader} joined words across a double space")
+        if reader == "PDF.js" and (PLAIN_SPACE not in copied or ISOLATED_MARK not in copied):
+            raise SystemExit("PDF.js changed a word boundary next to a marked space")
         print(f"{reader} passed")
 
 

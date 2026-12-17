@@ -31,7 +31,7 @@ python eval/pdf/compare.py /path/to/cache /path/to/cache/searchable.pdf candidat
 
 ## Reading the results
 
-Each PDF page is compared with the same OCR page. Words and consecutive six-word passages use NFC, ignore Unicode format characters and collapse whitespace. The counts include repeats. A loss means a previously matched occurrence disappeared, even if other occurrences were gained. Marked words require exact Arabic diacritics. The separate score without marks removes Waraqa’s Arabic diacritics from both texts. The reporter’s 25 queries were unavailable, so the passage counts cover every six-word window on each page. These counts measure extraction. Check literal Find results and selection rectangles separately.
+Each PDF page is compared with the same OCR page. Words and consecutive six-word passages use NFC, ignore Unicode format characters and collapse whitespace. The counts include repeats. A loss means a previously matched occurrence disappeared, even if other occurrences were gained. Marked words require exact Arabic diacritics. The separate score without marks removes Waraqa’s Arabic diacritics before counting words, so a standalone mark can disappear from the denominator. The reporter’s 25 queries were unavailable, so the passage counts cover every six-word window on each page. These counts measure extraction. Check literal Find results and selection rectangles separately.
 
 The number scores use runs of Arabic-Indic digits (`٠` through `٩`) in the raw text. The original count ignores the order of whole runs. The ordered count is the length of the longest common subsequence. Reversing four distinct numbers scores four unordered matches and one ordered match. Exact order requires the entire list to match on each numbered reference page. Extra numbers include repeats beyond the reference count and numbers on unnumbered pages.
 
@@ -45,19 +45,27 @@ A UTF-8 reference file can replace the cache for a single-page fixture or copied
 
 ## Limits
 
-MuPDF can reverse Arabic-Indic numbers, mirror brackets or move a final mark to the start of the first line in a text object. PDFium can place a final mark after punctuation. In any reader, a line ending in a mark can gain one trailing space. PDFKit requires macOS and is outside this four-reader comparison.
+MuPDF can reverse Arabic-Indic numbers, mirror brackets or move a final mark to the start of the first line in a text object. PDFium can place a final mark after punctuation. PDF.js can move a mark to the other side of a double space. Poppler can split a wide line around an isolated mark or repeated spaces before several marks. Use default `pdftotext` extraction for comparison. The full book was checked with both Poppler 24.02 and 26.01.
 
-Rotated pages and lines containing Latin letters, ASCII or Persian digits, or explicit formatting characters such as ZWNJ and RLM retain the fixed-width layout. The same fallback applies to runs of three or more spaces, repeated spaces against a hyphen, and marks that would overlap by half the font size or more. The font size depends on the median line height on the page.
+Rotated pages and lines containing Latin letters, ASCII or Persian digits, or explicit formatting characters such as ZWNJ and RLM retain the fixed-width layout. The same fallback applies to three or more spaces, repeated spaces against a hyphen, stacks longer than seven marks and excessive overlaps within words. At a word boundary the writer can shorten the marks’ advances and return the difference to the space to stay below half a font size of overlap. The font size depends on the median line height on the page.
+
+A line ending in a mark can gain one trailing space in any reader. Only the physical line edge can share that space with a mark. In Foxit this may still put the space before the final mark. A heading hyphen or a hyphen after a marked word may also attach to its neighbor. Acrobat’s reported mark displacement remains unconfirmed on the revised layout. Both Windows readers need native checks.
 
 ## Portable reader check
 
-Generate the same synthetic page with each writer, using a separate empty destination path for each output. This uses Pillow with libraqm and an Arabic font. No scan or OCR model is needed. From the repository root, install the pinned PDF.js dependency above and run the following with Node, Poppler and the Python development dependencies available.
+Generate the same synthetic page with each writer. Choose a new directory name for each run. The script creates that directory and refuses to overwrite an existing one. This uses Pillow with libraqm and an Arabic font. No scan or OCR model is needed. From the repository root, install the pinned PDF.js dependency above and run the following with Node, Poppler and the Python development dependencies available.
 
 ```sh
 python -m eval.pdf.fixture /tmp/reader-check /path/to/Amiri-Regular.ttf --check
 ```
 
-The check requires all four readers to keep the marked words together and requires MuPDF and PDF.js to return the page 41 quotation literally. Omit `--check` to generate the files without running the readers. To compare versions, run this checkout’s `fixture.py` by absolute path under each installed Waraqa environment, with no other Waraqa checkout on `PYTHONPATH`. Use the same font in both runs.
+The check requires all four readers to keep the marked words together and preserve a word break across two spaces when marks are removed. It also checks the literal page 41 quotation in MuPDF and PDF.js and two PDF.js boundaries around ordinary spaces and an isolated mark. Omit `--check` to generate the files without running the readers. To compare versions, run this checkout’s `fixture.py` by absolute path under each installed Waraqa environment, with no other Waraqa checkout on `PYTHONPATH`. Use the same font in both runs.
+
+On macOS, compare the two generated pages with PDFKit. The check allows one additional space after a line-final mark. It prints the baseline and candidate Find counts for each query and fails if a match is lost.
+
+```sh
+swift eval/pdf/pdfkit.swift /tmp/reader-before/searchable.pdf /tmp/reader-check/searchable.pdf
+```
 
 On Windows, open each generated `searchable.pdf` in the same version of Foxit or Acrobat. Use Select Text, Ctrl+A and Ctrl+C, then save each unedited result as UTF-8. Record the reader version. Run the following command with the two captured files.
 
@@ -65,4 +73,4 @@ On Windows, open each generated `searchable.pdf` in the same version of Foxit or
 python eval/pdf/compare.py --copied /tmp/reader-check/expected.txt before.txt after.txt
 ```
 
-Check the last mark on each line, both number lists and the two quoted lines in the raw copy. Separately try Find for `قَالَ عَبْدُ` and `قال عبد` and record the search options and whether the highlight covers the intended words. Clipboard scores cannot establish native Find behavior.
+Check the last mark on each line, the heading hyphen, both number lists and the two quoted lines in the raw copy. Separately try Find for `قَالَ عَبْدُ` and `قال عبد` and record the search options and whether the highlight covers the intended words. Try dragging over `كِتَابٌ` without the following hyphen. Clipboard scores cannot establish native Find behavior.
