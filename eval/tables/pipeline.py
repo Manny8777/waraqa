@@ -18,6 +18,7 @@ from waraqa.book.source import iter_pages
 from waraqa.book.tables import grid_table
 
 from . import CASES
+from .gates import gates
 from .grids import serialized, starts, structure, visible
 from .metrics import match, placement, recognition, reference
 from .resources import DIGESTS, FONT_SHA, REVISION, checked, models_at
@@ -165,34 +166,6 @@ def _replay(details, lines, raw, call, tokens, actual):
             reads = dict(zip(tokens, texts))
             reconstructed = {key: " ".join(reads[t] for t in val.split()).strip() for key, val in placed.items()}
             counters["replay_matches_pipeline"] = int(reconstructed == actual)
-
-
-def gates(page):
-    m = Counter(page["metrics"])
-    name = page["name"]
-    errors = []
-    if "error" in page:
-        return [page["error"]]
-    if not all(m[f"{kind}_matches_pipeline"] for kind in ("json", "html", "docx")):
-        errors.append("Export changed the grid or its contents")
-    if "replay_matches_pipeline" in m and not m["replay_matches_pipeline"]:
-        errors.append("ID replay differs from actual readings")
-    controls = {"a-upright": (24, 6), "b-separate": (19, 5), "c-upright": (15, 4)}
-    if name in controls:
-        expected, rows = controls[name]
-        if any(m[k] for k in ("duplicate", "split", "merged", "missing", "unmatched", "ambiguous")):
-            errors.append("Control detection changed")
-        if not m["one_table"] or not m["exact_grids"]:
-            errors.append("Missing or incorrect control grid")
-        if not m["image_correct"] == m["references"] == expected:
-            errors.append("Control detection or placement changed")
-        if not m["image_correct_rtl"] == m["image_ordered_rows"] == rows:
-            errors.append("RTL order changed")
-    if name == "b-separate" and not any((v["row"], v["col"], v["text"]) == (4, 1, "") for v in page["actual"]):
-        errors.append("Lost the separate blank cell")
-    if name == "c-upright" and not m["image_correct_cell_order"] == m["image_ordered_cells"] == 3:
-        errors.append("Course descriptions changed order")
-    return errors
 
 
 def grid_status(page):

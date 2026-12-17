@@ -6,6 +6,7 @@ from pathlib import Path
 import numpy as np
 import pytest
 
+from eval.tables import CASES
 from eval.tables.grids import serialized, starts, structure
 from eval.tables.metrics import match, placement, recognition
 from eval.tables.pipeline import gates, score_page
@@ -115,27 +116,139 @@ def test_real_serializers_keep_covered_row_and_rtl_starts_after_colspan():
     assert structure(expected, false)["exact_grids"] == 0
 
 
-def test_gates_reject_empty_control_and_lost_blank():
-    from collections import Counter
+@pytest.mark.parametrize(
+    "markup",
+    [
+        '<table dir="ltr">',
+        '<table dir="auto">',
+        '<table style="direction: LTR !important">',
+        '<div dir="ltr"><table>',
+        '<div style="direction:ltr"><table>',
+    ],
+)
+def test_html_checks_direction_before_parsing_cells(monkeypatch, markup):
+    from waraqa.book.render import BookRenderer
 
-    m = Counter(
+    asset = Asset("table", (0, 0, 200, 100), "t.png", 1, cells=[["١", "٢"]])
+    page = Page("p", 200, 100, [], [], [], [asset])
+    chunks = BookRenderer().render([page])
+    mutated = "".join(chunks).replace("<table>", markup)
+    monkeypatch.setattr(BookRenderer, "render", lambda self, pages: [mutated])
+    with pytest.raises(ValueError, match="RTL HTML"):
+        serialized(page)
+
+
+def test_html_table_inherits_document_styles_but_not_sibling_or_cell_direction(monkeypatch):
+    from eval.tables import grids
+    from waraqa.book import render
+
+    asset = Asset("table", (0, 0, 200, 100), "t.png", 1, cells=[["١", "٢"]])
+    page = Page("p", 200, 100, [], [], [], [asset])
+    for css in ("body{direction:ltr}", "table{direction:ltr}", "html{direction:ltr}"):
+        monkeypatch.setattr(render, "CSS", css)
+        with pytest.raises(ValueError, match="RTL HTML"):
+            serialized(page)
+    monkeypatch.setattr(render, "CSS", "")
+    monkeypatch.setattr(grids, "html_document", lambda title, body: f"<html><body>{body}</body></html>")
+    with pytest.raises(ValueError, match="RTL HTML"):
+        serialized(page)
+    markup = '<div dir="ltr"><table dir="RTL"><tr><td dir="ltr">١</td><td>٢</td></tr></table></div>'
+    monkeypatch.setattr(render.BookRenderer, "render", lambda self, pages: [markup])
+    assert serialized(page)["html"] == [starts(asset.cells, [])]
+    monkeypatch.setattr(grids, "html_document", render.html_document)
+    monkeypatch.setattr(render, "CSS", "pre{direction:ltr}")
+    markup = "<pre>code</pre><hr/><table><tr><td>١</td><td>٢</td></tr></table>"
+    assert serialized(page)["html"] == [starts(asset.cells, [])]
+
+
+def passing_metrics(references, matched, eligible, correct, rows, cells=0):
+    return dict(
         one_table=1,
         exact_grids=1,
-        references=19,
-        image_correct=19,
-        image_ordered_rows=5,
-        image_correct_rtl=5,
+        references=references,
+        matched=matched,
+        image_eligible=eligible,
+        image_correct=correct,
+        image_ordered_rows=rows,
+        image_correct_rtl=rows,
+        image_ordered_cells=cells,
+        image_correct_cell_order=cells,
+        replay_matches_pipeline=1,
         json_matches_pipeline=1,
         html_matches_pipeline=1,
         docx_matches_pipeline=1,
     )
+
+
+def test_gates_reject_lost_blank():
+    m = passing_metrics(19, 19, 19, 19, 5)
     page = dict(name="b-separate", metrics=m, actual=[dict(row=4, col=1, text="")])
     assert not gates(page)
     page["actual"][0]["text"] = "-"
     assert gates(page)
-    page["actual"][0]["text"] = ""
-    m["image_correct"] = 18
+
+
+def test_every_drawing_has_a_baseline_and_rejects_a_missing_table():
+    from eval.tables.gates import BASELINES
+
+    assert BASELINES.keys() == CASES.keys()
+    for name in CASES:
+        assert gates(
+            dict(
+                name=name,
+                metrics=dict(json_matches_pipeline=1, html_matches_pipeline=1, docx_matches_pipeline=1),
+                actual=[],
+            )
+        )
+    assert gates(dict(name="unknown", metrics=passing_metrics(24, 24, 24, 24, 6)))
+
+
+def test_imperfect_grid_allows_improvements_but_rejects_losses_even_at_zero_correct():
+    m = passing_metrics(24, 24, 24, 0, 0)
+    page = dict(name="a-extra-row", metrics=m)
+    assert not gates(page)
+    m.update(exact_grids=0, extra_rows=1, extra_cells=4)
+    assert not gates(page)
+    for change in [
+        dict(matched=23),
+        dict(image_eligible=23),
+        dict(references=25),
+        dict(one_table=0),
+        dict(image_fallback_pages=1),
+        dict(excluded_pages=1),
+        dict(extra_cells=5),
+        dict(extra_rows=2),
+        dict(false_spans=1),
+        dict(missed_spans=1),
+        dict(missing_cells=1),
+        dict(missing_rows=1),
+        dict(missing_columns=1),
+        dict(extra_columns=1),
+    ]:
+        assert gates(dict(name="a-extra-row", metrics=m | change)), change
+    del m["replay_matches_pipeline"]
     assert gates(page)
+
+
+def test_a_missed_merged_cell_does_not_hide_an_extra_missing_unit_cell():
+    expected = starts([["a", "b"], ["total"]], [[(1, 1), (1, 1)], [(1, 2)]])
+    m = passing_metrics(19, 18, 18, 18, 5)
+    for rows, fails in [([["a", "b"], ["total", ""]], False), ([["a"], ["total", ""]], True)]:
+        measured = structure(expected, starts(rows, []))
+        assert bool(gates(dict(name="b-shifted", metrics=m | measured))) == fails
+
+
+def test_fragments_need_placement_and_order_on_the_same_drawing():
+    m = passing_metrics(16, 14, 14, 14, 4, 2)
+    assert not gates(dict(name="c-fragments", metrics=m))
+    for change in [
+        dict(image_correct=13),
+        dict(image_correct_rtl=3),
+        dict(image_correct_cell_order=1),
+        dict(image_ordered_cells=1, image_correct_cell_order=1),
+        dict(exact_grids=0),
+    ]:
+        assert gates(dict(name="c-fragments", metrics=m | change))
 
 
 def test_false_decimals_and_dashes_are_separate_from_omissions():
@@ -182,19 +295,7 @@ def test_conflicting_boxes_exclude_every_affected_reference():
 
 
 def test_control_checks_do_not_cancel_out_or_pass_without_support():
-    m = dict(
-        one_table=1,
-        exact_grids=1,
-        references=15,
-        image_correct=15,
-        image_ordered_rows=4,
-        image_correct_rtl=4,
-        image_ordered_cells=3,
-        image_correct_cell_order=3,
-        json_matches_pipeline=1,
-        html_matches_pipeline=1,
-        docx_matches_pipeline=1,
-    )
+    m = passing_metrics(15, 15, 15, 15, 4, 3)
     assert not gates(dict(name="c-upright", metrics=m))
     for changed in [
         dict(image_ordered_cells=4),

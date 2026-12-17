@@ -4,14 +4,16 @@ from __future__ import annotations
 
 import io
 import json
+import re
 import zipfile
 from bisect import bisect_left
 from collections import Counter
+from html.parser import HTMLParser
 from xml.etree import ElementTree
 
 from waraqa.book import export
 from waraqa.book.page import Page
-from waraqa.book.render import BookRenderer
+from waraqa.book.render import BookRenderer, html_document
 
 Grid = dict[tuple[int, int, int, int], str]
 
@@ -56,6 +58,8 @@ def structure(expected: Grid, actual: Grid):
         extra_rows=max(0, ar - er),
         missing_columns=max(0, ec - ac),
         extra_columns=max(0, ac - ec),
+        missing_cells=len(expected.keys() - actual.keys()),
+        extra_cells=len(actual.keys() - expected.keys()),
         missed_spans=sum((h, w) != (1, 1) for _, _, h, w in expected.keys() - actual.keys()),
         false_spans=sum((h, w) != (1, 1) for _, _, h, w in actual.keys() - expected.keys()),
     )
@@ -94,10 +98,57 @@ def _word_tables(content: bytes):
         yield {(r, c, h, w): t for (r, c, w), (h, t) in cells.items()}
 
 
+def _direction(style):
+    values = re.findall(r"(?:^|;)\s*direction\s*:\s*([^;!\s]+)", style.lower())
+    return values[-1] if values else None
+
+
+class _TableDirection(HTMLParser):
+    """Check the book's inherited direction before block parsing drops HTML attributes."""
+
+    def __init__(self):
+        super().__init__()
+        self.stack = []
+        self.styles = {}
+
+    def handle_data(self, data):
+        if self.stack and self.stack[-1][0] == "style":
+            for selectors, body in re.findall(r"([^{}]+)\{([^{}]*)\}", data):
+                if value := _direction(body):
+                    for selector in selectors.lower().split(","):
+                        # Waraqa sets direction with tag selectors. Fail closed if that changes.
+                        if not selector.strip().isalpha():
+                            raise ValueError(f"Unsupported direction selector {selector!r}")
+                        self.styles[selector.strip()] = value
+
+    def handle_starttag(self, tag, attrs):
+        if tag in {"br", "hr", "img", "meta", "link"}:
+            return
+        self.stack.append((tag, dict(attrs)))
+        if tag != "table":
+            return
+        # The head stylesheet can also set direction on the root element.
+        for element, attributes in reversed(self.stack):
+            value = _direction(attributes.get("style") or "") or self.styles.get(element) or attributes.get("dir")
+            if value:
+                if value.lower() == "rtl":
+                    return
+                break
+        raise ValueError("Expected an RTL HTML table")
+
+    def handle_endtag(self, tag):
+        if self.stack and self.stack[-1][0] == tag:
+            self.stack.pop()
+
+
 def serialized(page: Page):
     restored = Page.from_dict(json.loads(json.dumps(page.to_dict())))
     page_tables = [starts(a.cells, a.spans) for a in restored.assets if a.label == "table"]
-    items = export.blocks(BookRenderer().render([restored]))
+    chunks = BookRenderer().render([restored])
+    direction = _TableDirection()
+    direction.feed(html_document("", "<hr/>".join(chunks)))
+    direction.close()
+    items = export.blocks(chunks)
     html = [starts(b.rows, b.spans) for b in items if b.kind == "table"]
     # Omit non-table blocks such as figures, which need a separate asset directory.
     word = export.docx_bytes([b for b in items if b.kind == "table"], {}, "", ".")
