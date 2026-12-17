@@ -327,3 +327,63 @@ def test_missing_bottom_border_disqualifies_tilted_columns_too():
         cell.box = x - 45, y, right - 45, bottom
     line = move(345, 98, 365, 118)
     assert place(page, cells=cells, line=line, layout=box)[0][2] == "x"
+
+
+def test_captured_tilted_years_keep_detector_padding_and_predicted_cell_drift():
+    import json
+    from pathlib import Path
+
+    # DBNet and SLANet+ on the -3° year drawing. Only the rules are redrawn.
+    sample = json.loads((Path(__file__).parent / "data/table-tilted.json").read_text())
+    page = np.full((1060, 1460), 255, np.uint8)
+    for start, end in sample["rules"]:
+        cv2.line(page, start, end, 0, 2)
+    cells = [Cell(tuple(b), *divmod(i, 4)) for i, b in enumerate(sample["predictions"])]
+    ids = [str(i) for i in range(len(sample["lines"]))]
+    result = grid_table(cells, sample["lines"], ids, gray=page, table_box=sample["box"])
+    assert result.rows == [list(map(str, row)) for row in sample["expected"]]
+
+
+@pytest.mark.parametrize(
+    "angle,lines",
+    [
+        (0, [(1053, 76, 1157, 125), (225, 85, 320, 132), (1052, 116, 1157, 165)]),
+        (-3, [(1055, 96, 1164, 154), (227, 58, 328, 114), (1057, 142, 1159, 183)]),
+        (3, [(1048, 55, 1152, 106), (219, 102, 317, 155), (1047, 92, 1153, 143)]),
+    ],
+)
+def test_merged_title_orders_detector_fragments_before_the_line_below(angle, lines):
+    # Waraqa 6b7b57c, Amiri Regular 24 px. The detector fits each line independently.
+    page, box, cells, _ = tilted_grid(angle, merged=True)
+    words = ["الجزء الأول", "الجزء الثاني", "السطر التالي"]
+    original = lines.copy()
+    table = grid_table(cells, lines, words, gray=page, table_box=box)
+    assert table.rows[0] == ["الجزء الأول الجزء الثاني السطر التالي"]
+    assert table.spans[0] == [(1, 4)]
+    assert lines == original
+
+
+@pytest.mark.parametrize(
+    "crossing,expected",
+    [
+        ((365, 191, 395, 210), "right left"),  # Crosses a column divider.
+        ((160, 223, 249, 255), "left right"),  # Crosses a row divider.
+    ],
+)
+def test_only_trusted_horizontal_rules_change_fragment_order(crossing, expected):
+    page, box, cells, move = tilted_grid(-3, merged=True)
+    lines = [move(1010, 94, 1150, 112), move(195, 94, 330, 112), move(*crossing)]
+    table = grid_table(cells, lines, ["right", "left", "other"], gray=page, table_box=box)
+    assert table.rows[0] == [expected]
+
+
+@pytest.mark.parametrize("end", [466.0, float("nan"), float("inf")])
+def test_invalid_envelope_only_disables_projection_in_its_own_cell(end, caplog):
+    page, box, cells, move = tilted_grid(-3, merged=True)
+    lines = [move(1010, 94, 1150, 112), move(195, 94, 330, 112)]
+    words = ["right", "left", "other"]
+    for y, expected in [(125, "left right other"), (200, "right left")]:
+        extra = (450.0, y, end, y)
+        result = grid_table(cells, [*lines, extra], words, gray=page, table_box=box)
+        assert result.rows[0] == [expected]
+        assert str(extra) in caplog.text

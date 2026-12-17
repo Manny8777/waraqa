@@ -43,14 +43,29 @@ class _Rotation:
     def text_box(self, box: Sequence[float]) -> Box | None:
         # The detector reports an axis-aligned envelope. Undo its expansion
         # before checking for a separator through the middle of a wide line.
+        if not all(map(math.isfinite, box)):
+            return None
         x, y = self.point(center(box))
         w, h = box[2] - box[0], box[3] - box[1]
         c, s = self.cos, abs(self.sin)
+        if c <= s:
+            return None
         half = 0.5 / (c * c - s * s)
         dx, dy = (w * c - h * s) * half, (h * c - w * s) * half
-        if dx <= 0 or dy <= 0:
+        bounds = x - dx, y - dy, x + dx, y + dy
+        if dx <= 0 or dy <= 0 or not all(map(math.isfinite, bounds)):
             return None
-        return x - dx, y - dy, x + dx, y + dy
+        return bounds
+
+    def text_boxes(self, lines: Sequence[Sequence[float]]) -> list[Box] | None:
+        # A partial projection would compare page coordinates with frame coordinates.
+        projected = []
+        for line in lines:
+            moved = self.text_box(line)
+            if moved is None:
+                return None
+            projected.append(moved)
+        return projected
 
 
 @dataclass
@@ -265,12 +280,9 @@ def detect_rules(
     if aligned is None:
         return horizontal, vertical
     mask, frame, rotation = aligned
-    projected = []
-    for line in lines:
-        moved = rotation.text_box(line)
-        if moved is None:
-            return horizontal, vertical
-        projected.append(moved)
+    projected = rotation.text_boxes(lines)
+    if projected is None:
+        return horizontal, vertical
     return (
         horizontal or _axis_rules(mask, (0, 0), frame, rows, projected, 1, rotation),
         vertical or _axis_rules(mask, (0, 0), frame, columns, projected, 0, rotation),
