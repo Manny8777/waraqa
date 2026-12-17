@@ -80,6 +80,12 @@ def gates(page):
     ):
         if m[key] < minimum:
             errors.append(f"{key} fell to {m[key]} (minimum {minimum})")
+    # Even a line already one row too low can move to a wrong column.
+    if m["image_wrong_column"] or m["image_wrong_row"] > base.eligible - base.correct:
+        errors.append("More misplaced rows or columns than the baseline allows")
+    for key, count in m.items():
+        if key.startswith("image_delta_") and key != "image_delta_1_0" and count:
+            errors.append(f"Unexpected placement displacement {key} ({count})")
     if m["image_ordered_rows"] != m["image_correct_rtl"] or m["image_ordered_cells"] != m["image_correct_cell_order"]:
         errors.append("RTL or within-cell order changed")
     if base.control:

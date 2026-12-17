@@ -123,6 +123,7 @@ def test_real_serializers_keep_covered_row_and_rtl_starts_after_colspan():
         '<table dir="ltr">',
         '<table dir="auto">',
         '<table style="direction: LTR !important">',
+        '<table style="direction:rtl;direction:ltr">',
         '<table style="direction:ltr!important;direction:rtl">',
         '<div dir="ltr"><table>',
         '<div style="direction:ltr"><table>',
@@ -200,14 +201,17 @@ def test_gates_reject_lost_blank():
 
 def test_every_drawing_has_a_baseline_and_rejects_a_missing_table():
     assert BASELINES.keys() == CASES.keys()
-    for name in CASES:
-        assert gates(
-            dict(
-                name=name,
-                metrics=dict(json_matches_pipeline=1, html_matches_pipeline=1, docx_matches_pipeline=1),
-                actual=[],
-            )
+    empty = Page("p", 200, 100, [], [], [], [])
+    for name, base in BASELINES.items():
+        report = score_page(dict(name=name, split="development", cells=[], scale=1, page=[200, 100]), empty, [], [])
+        assert report["metrics"]["html_matches_pipeline"] == 1
+        assert "Expected one table with image-assisted placement" in gates(report)
+        m = passing_metrics(
+            base.references, base.matched, base.eligible, base.correct, base.rtl_rows, base.ordered_cells
         )
+        for kind in ("json", "html", "docx"):
+            page = dict(name=name, metrics=m | {f"{kind}_matches_pipeline": 0}, actual=[])
+            assert "Export changed the grid or its contents" in gates(page)
     assert gates(dict(name="unknown", metrics=passing_metrics(24, 24, 24, 24, 6)))
 
 
@@ -220,6 +224,8 @@ def test_imperfect_grid_allows_improvements_but_rejects_losses_even_at_zero_corr
     for change in [
         dict(matched=23),
         dict(image_eligible=23),
+        dict(image_wrong_column=1),
+        dict(image_wrong_row=25),
         dict(references=25),
         dict(one_table=0),
         dict(image_fallback_pages=1),
@@ -239,11 +245,31 @@ def test_imperfect_grid_allows_improvements_but_rejects_losses_even_at_zero_corr
     assert gates(page)
 
 
+def test_wrong_columns_or_larger_shifts_cannot_hide_behind_zero_correct():
+    lines = {i: (*divmod(i, 4), "٩", ()) for i in range(24)}
+    matched = {i: [i] for i in lines}
+    tokens = [f"b{i}" for i in lines]
+    rows = [tokens[i : i + 4] for i in range(0, 24, 4)]
+    blank = [""] * 4
+    m = passing_metrics(24, 24, 24, 0, 0)
+    m.update(exact_grids=0, extra_rows=1, extra_cells=4)
+    for moved, fails in [
+        (rows, False),
+        ([row[1:] + row[:1] for row in rows], True),
+        (rows[2:] + rows[:2], True),
+    ]:
+        stats, _ = placement(lines, matched, tokens, starts([blank, *moved], []))
+        assert stats["correct"] == 0
+        metrics = m | {f"image_{k}": v for k, v in stats.items()}
+        assert bool(gates(dict(name="a-extra-row", metrics=metrics))) == fails
+
+
 def test_a_missed_merged_cell_does_not_hide_an_extra_missing_unit_cell():
     expected = starts([["a", "b"], ["total"]], [[(1, 1), (1, 1)], [(1, 2)]])
     m = passing_metrics(19, 18, 18, 18, 5)
     for rows, fails in [([["a", "b"], ["total", ""]], False), ([["a"], ["total", ""]], True)]:
         measured = structure(expected, starts(rows, []))
+        assert measured["extra_cells"] == 2
         assert bool(gates(dict(name="b-shifted", metrics=m | measured))) == fails
 
 
@@ -253,6 +279,7 @@ def test_fragments_need_placement_and_order_on_the_same_drawing():
     for change in [
         dict(image_correct=13),
         dict(image_correct_rtl=3),
+        dict(image_ordered_rows=3, image_correct_rtl=3),
         dict(image_correct_cell_order=1),
         dict(image_ordered_cells=1, image_correct_cell_order=1),
         dict(exact_grids=0),
