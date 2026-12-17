@@ -195,10 +195,10 @@ def _choose(c: _Candidate, base: Recognition, probes: list[Recognition]) -> Deci
         return Decision("insufficient agreement", density=c.density)
     best = max(good, key=lambda r: r.confidence)
     digits = best.text.replace("٫", "")
-    for r in [base, *probes]:
-        # Spaces can split a number into separate bidi runs. Compare the
-        # digits in their printed order before those runs are reordered.
-        compact = "".join(r.visual.split())
+    # Spaces can split a number into separate bidi runs. Compare the
+    # printed glyphs before those runs are reordered.
+    readings = [("".join(r.visual.split()), r.confidence) for r in (base, *probes)]
+    for compact, _ in readings:
         if PUNCTUATION.search(compact):
             return Decision("other punctuation", density=c.density)
         if compact.isdigit() and compact != digits:
@@ -206,8 +206,7 @@ def _choose(c: _Candidate, base: Recognition, probes: list[Recognition]) -> Deci
         if HAS_DECIMAL.search(compact) and compact != best.text:
             return Decision("other decimal", density=c.density)
     # A border in the original crop can itself produce a confident letter.
-    # Keep a competing letter when it survives cropping out the borders.
-    if any(r.confidence >= 0.9 and len(r.text) == c.count and ALTERNATIVE.search(r.text) for r in probes):
+    if any(conf >= 0.9 and len(text) == c.count and ALTERNATIVE.search(text) for text, conf in readings[1:]):
         return Decision("other letter", density=c.density)
     return Decision("accepted", best, c.density)
 

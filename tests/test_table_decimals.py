@@ -59,7 +59,7 @@ def test_return_a_whole_agreeing_reading_from_a_framed_crop(value, base):
     image = token(frame=True)
     prior = image.copy()
     best = Recognition(value, "visual", 0.91)
-    assert retry(base, [read("٠ ر٥"), read(value, 0.81), best], image) == best
+    assert retry(base, [read(".."), read(value, 0.81), best], image) == best
     assert np.array_equal(image, prior)
 
 
@@ -69,6 +69,34 @@ def test_do_not_override_conflicting_readings(alternative):
     assert retry("٥٢", [good, good, read(alternative)]) is None
     if alternative != "٥ر٢":
         assert retry(alternative, [good] * 3) is None
+
+
+@pytest.mark.parametrize("visual", ["٥ر٢", "٥ ر٢", "٥ر ٢", "٥ ر ٢", " ٥ر٢ ", "٥\tر\u00a0٢", "٠ ر٥"])
+def test_spaced_competing_letter_veto_requires_a_confident_probe(visual):
+    good = read("٥٫٢")
+    strong = Recognition(logical_from_visual(visual), visual, 0.90)
+    weak = Recognition(strong.text, visual, 0.899)
+    image = token(frame=True)
+    result = next(decisions(Reader([strong, good, good]), [image], [read("٥٢")]))
+    assert result.reading is None and result.reason == "other letter"
+    assert retry("٥٢", [good, weak, good], image) == good
+    assert next(decisions(Reader([good] * 3), [image], [strong])).reading == good
+
+
+@pytest.mark.parametrize("visual", ["٥ ر٢٣", "٥٢ ر", "ر ٥٢"])
+def test_letter_must_fall_between_digits_and_match_the_component_count(visual):
+    good = read("٥٫٢")
+    alternative = Recognition(logical_from_visual(visual), visual, 0.95)
+    assert retry("٥٢", [good, good, alternative]) == good
+
+
+def test_letter_in_a_longer_number_matches_only_the_full_glyph_count():
+    image = token()
+    image[18:35, 4:14] = 14
+    good = read("١٥٫٢")
+    for visual, expected in [("٥ ر٢", good), ("١٥ ر٢", None)]:
+        alternative = Recognition(logical_from_visual(visual), visual, 0.95)
+        assert retry("", [good, good, alternative], image) == expected
 
 
 @pytest.mark.parametrize("visual", ["٥٬ ٠", "٥ ٬٠", "٥, .", "٥، .", "٥,و .", "٥ . ٠", "٥؍٠"])
