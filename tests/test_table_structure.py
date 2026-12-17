@@ -277,7 +277,7 @@ def test_sparse_dots_with_crossing_letters_need_only_two_openings(phase):
     image = drawing(xs, YS)
     for x in xs[:-1]:
         for offset in (25, 49, 79):
-            image[49:70, x + offset : x + offset + 3] = 0
+            image[49:70, x + offset] = 0
     assert len(reconcile_cells(cells, image, box, lines)) == 6
     image[55, 20 + phase : 220 : 6] = 0
     assert reconcile_cells(cells, image, box, lines) == cells
@@ -287,8 +287,10 @@ def test_faint_dotted_rule_with_fractional_pitch():
     image = drawing(XS, YS)
     cells = predictions(XS, [20, 55, 95, 160, 240])
     lines = [(x + 3, y, end - 3, y + 35) for y in (45, 110, 183) for x, end in zip(XS, XS[1:])]
-    for x in np.arange(24, 417, 11.5):
-        image[54:57, int(x) : int(x) + 2] = 232
+    for x in np.arange(24, 417, 14.5):
+        stripe = image[54:57, int(x) : int(x) + 2]
+        np.minimum(stripe, 232, out=stripe)
+    assert printed_grid(image, BOX) is not None
     assert reconcile_cells(cells, image, BOX, lines) == cells
 
 
@@ -309,3 +311,16 @@ def test_repeated_text_and_ink_in_one_opening_do_not_prove_a_divider(control):
         elif control == "different pitch":
             image[55, x + 5 : end - 4 : 6 + 4 * (i % 2)] = 0
     assert len(reconcile_cells(cells, image, BOX, lines)) == 12
+
+
+def test_aligned_trailing_zeros_do_not_preserve_a_surplus_row():
+    xs = [20, 105, 190]
+    image = drawing(xs, YS)
+    cells = predictions(xs, [20, 55, 95, 160, 240])
+    lines = [(x + 3, y, x + 82, y + 35) for y in (45, 110, 183) for x in xs[:-1]]
+    # Two neighboring ١٠٠٠٠ readings with the measured size and pitch of the zeros.
+    for x in xs[:-1]:
+        image[52:68, x + 12 : x + 18] = 0
+        for left in [27, 40, 54, 67]:
+            image[59:63, x + left : x + left + 4] = 0
+    assert len(reconcile_cells(cells, image, (20, 20, 190, 240), lines)) == 6

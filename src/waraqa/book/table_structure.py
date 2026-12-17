@@ -190,6 +190,9 @@ def _dotted_lines(dark: np.ndarray) -> list[tuple[int, float]]:
         pitch = median_low(steps)
         if pitch > max(16, height / 3) or 2 * median_low(widths) >= pitch:
             continue
+        # A short group of zeros after a digit can have the same spacing.
+        if max(centers[0], width - centers[-1]) > 1.5 * pitch + PITCH_TOLERANCE:
+            continue
         # A crossing glyph can absorb a dot. Require a majority of direct
         # steps and bound the length of any interruption.
         direct = np.abs(steps - pitch) <= PITCH_TOLERANCE
