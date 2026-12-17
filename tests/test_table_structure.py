@@ -313,6 +313,8 @@ def faint_rule(xs, phase, pitch=14.5, dot_width=2):
         ([20, 390, 420], 14.5, 2, np.arange(0, 14.5, 0.5)),
         ([20, 48, 420], 15.8, 3, [1]),  # Two dots, one clipped to a pixel.
         ([20, 56, 420], 15.8, 3, [1]),  # Three dots clipped at both ends.
+        ([20, 54, 420], 15.8, 4, [0]),  # Only one pixel of each end dot survives.
+        ([20, 372, 420], 21.75, 4, [5]),
         ([20, 60, 420], 14.5, 3, [8.5]),  # Three dots with the last one clipped.
     ],
 )
