@@ -98,9 +98,19 @@ def _word_tables(content: bytes):
         yield {(r, c, h, w): t for (r, c, w), (h, t) in cells.items()}
 
 
-def _direction(style):
-    values = re.findall(r"(?:^|;)\s*direction\s*:\s*([^;!\s]+)", style.lower())
-    return values[-1] if values else None
+def _direction(style, prior=None):
+    for declaration in style.lower().split(";"):
+        prop, _, value = declaration.partition(":")
+        if prop.strip() != "direction":
+            continue
+        value, _, priority = value.partition("!")
+        important = priority.strip() == "important"
+        if important or not prior or not prior[1]:
+            prior = value.strip(), important
+    return prior
+
+
+CSS_COMMENT = re.compile(r"/\*.*?\*/", re.DOTALL)
 
 
 class _TableDirection(HTMLParser):
@@ -113,13 +123,17 @@ class _TableDirection(HTMLParser):
 
     def handle_data(self, data):
         if self.stack and self.stack[-1][0] == "style":
-            for selectors, body in re.findall(r"([^{}]+)\{([^{}]*)\}", data):
-                if value := _direction(body):
-                    for selector in selectors.lower().split(","):
-                        # Waraqa sets direction with tag selectors. Fail closed if that changes.
-                        if not selector.strip().isalpha():
-                            raise ValueError(f"Unsupported direction selector {selector!r}")
-                        self.styles[selector.strip()] = value
+            css = CSS_COMMENT.sub("", data).lower()
+            if "@" in css and "direction" in css:
+                raise ValueError("Unsupported conditional direction rules")
+            for selectors, body in re.findall(r"([^{}]+)\{([^{}]*)\}", css):
+                if "direction" not in body:
+                    continue
+                for selector in map(str.strip, selectors.split(",")):
+                    # Waraqa sets direction with tag selectors. Fail closed if that changes.
+                    if not selector.isalpha():
+                        raise ValueError(f"Unsupported direction selector {selector!r}")
+                    self.styles[selector] = _direction(body, self.styles.get(selector))
 
     def handle_starttag(self, tag, attrs):
         if tag in {"br", "hr", "img", "meta", "link"}:
@@ -129,7 +143,9 @@ class _TableDirection(HTMLParser):
             return
         # The head stylesheet can also set direction on the root element.
         for element, attributes in reversed(self.stack):
-            value = _direction(attributes.get("style") or "") or self.styles.get(element) or attributes.get("dir")
+            inline = CSS_COMMENT.sub("", attributes.get("style") or "")
+            rule = _direction(inline, self.styles.get(element))
+            value = rule[0] if rule else attributes.get("dir")
             if value:
                 if value.lower() == "rtl":
                     return

@@ -7,9 +7,10 @@ import numpy as np
 import pytest
 
 from eval.tables import CASES
+from eval.tables.gates import BASELINES, gates
 from eval.tables.grids import serialized, starts, structure
 from eval.tables.metrics import match, placement, recognition
-from eval.tables.pipeline import gates, score_page
+from eval.tables.pipeline import score_page
 from waraqa.book.page import Asset, Page
 from waraqa.book.tables import Cell, grid_table
 
@@ -122,6 +123,7 @@ def test_real_serializers_keep_covered_row_and_rtl_starts_after_colspan():
         '<table dir="ltr">',
         '<table dir="auto">',
         '<table style="direction: LTR !important">',
+        '<table style="direction:ltr!important;direction:rtl">',
         '<div dir="ltr"><table>',
         '<div style="direction:ltr"><table>',
     ],
@@ -144,9 +146,13 @@ def test_html_table_inherits_document_styles_but_not_sibling_or_cell_direction(m
 
     asset = Asset("table", (0, 0, 200, 100), "t.png", 1, cells=[["١", "٢"]])
     page = Page("p", 200, 100, [], [], [], [asset])
-    for css in ("body{direction:ltr}", "table{direction:ltr}", "html{direction:ltr}"):
+    for css in ("body{/* book */ direction:ltr}", "table{direction:ltr}", "html{direction:ltr}"):
         monkeypatch.setattr(render, "CSS", css)
         with pytest.raises(ValueError, match="RTL HTML"):
+            serialized(page)
+    for css in ("table.ltr{direction:ltr}", "@media print{table{direction:rtl}}"):
+        monkeypatch.setattr(render, "CSS", css)
+        with pytest.raises(ValueError, match="Unsupported"):
             serialized(page)
     monkeypatch.setattr(render, "CSS", "")
     monkeypatch.setattr(grids, "html_document", lambda title, body: f"<html><body>{body}</body></html>")
@@ -156,6 +162,10 @@ def test_html_table_inherits_document_styles_but_not_sibling_or_cell_direction(m
     monkeypatch.setattr(render.BookRenderer, "render", lambda self, pages: [markup])
     assert serialized(page)["html"] == [starts(asset.cells, [])]
     monkeypatch.setattr(grids, "html_document", render.html_document)
+    monkeypatch.setattr(render, "CSS", "table{direction:ltr!important}")
+    markup = '<table style="direction:rtl"><tr><td>١</td><td>٢</td></tr></table>'
+    with pytest.raises(ValueError, match="RTL HTML"):
+        serialized(page)
     monkeypatch.setattr(render, "CSS", "pre{direction:ltr}")
     markup = "<pre>code</pre><hr/><table><tr><td>١</td><td>٢</td></tr></table>"
     assert serialized(page)["html"] == [starts(asset.cells, [])]
@@ -189,8 +199,6 @@ def test_gates_reject_lost_blank():
 
 
 def test_every_drawing_has_a_baseline_and_rejects_a_missing_table():
-    from eval.tables.gates import BASELINES
-
     assert BASELINES.keys() == CASES.keys()
     for name in CASES:
         assert gates(
@@ -216,6 +224,7 @@ def test_imperfect_grid_allows_improvements_but_rejects_losses_even_at_zero_corr
         dict(one_table=0),
         dict(image_fallback_pages=1),
         dict(excluded_pages=1),
+        dict(extra_rows=0, extra_cells=0),
         dict(extra_cells=5),
         dict(extra_rows=2),
         dict(false_spans=1),
