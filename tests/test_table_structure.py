@@ -321,6 +321,7 @@ def test_faint_dotted_rule_with_fractional_pitch(xs, pitch, dot_width, phases):
         ([(33, 53, 3, 4)], False),  # A centered Amiri Bold ٠ beside 2 × 3 dots.
         ([(26, 48, 2, 14), (34, 54, 2, 3)], False),  # ١٠ beside a dotted leader.
         ([(27, 54, 2, 3), (34, 54, 2, 3)], False),
+        ([(28, 54, 4, 3), (43, 54, 2, 3)], False),
         ([(28, 54, 2, 3), (43, 54, 2, 3), (35, 56, 1, 1)], False),
     ],
 )
@@ -337,17 +338,44 @@ def test_a_leader_needs_matching_ink_in_the_narrow_column(dots, keep):
     assert len(reconcile_cells(cells, image, BOX, lines)) == (8 if keep else 6)
 
 
-@pytest.mark.parametrize("divider", [60, 90])
-def test_a_short_pattern_cannot_leave_an_interior_dot_missing(divider):
+@pytest.mark.parametrize(
+    "dot, train, keep",
+    [
+        (34, [63, 78, 92, 107, 121], True),
+        (34, [63, 78, 92, 107], False),  # Too little support for just one dot.
+        (34, [63, 78, 92, 107, 121, 132, 150, 165, 179], False),  # Irregular spacing.
+        (30, [58, 72, 86, 100, 114, 128], False),  # Missing another dot at x=44.
+        (31, [52, 94, 115, 136, 157, 178], False),  # Clipped edge, then a gap before the train.
+    ],
+)
+def test_lone_dot_requires_a_regular_train_and_no_missing_dots(dot, train, keep):
+    end = train[-1] + 12
+    xs = [20, 50, end]
+    box = (20, 20, end, 240)
+    image = drawing(xs, YS)
+    cells = predictions(xs, [20, 55, 95, 160, 240])
+    lines = [(x + 3, y, r - 3, y + 35) for y in (45, 110, 183) for x, r in zip(xs, xs[1:])]
+    for x in [dot, *train]:
+        image[54:57, x : x + 2] = 232
+    assert printed_grid(image, box) is not None
+    assert len(reconcile_cells(cells, image, box, lines)) == (8 if keep else 6)
+
+
+@pytest.mark.parametrize(
+    "divider, pair, start",
+    [
+        (60, [25, 39], 67),  # Missing third dot before the divider.
+        (68, [36, 50], 74),  # The column fits three complete periods.
+        (50, [28, 42], 70),  # The train stops short of the divider.
+    ],
+)
+def test_a_short_pattern_needs_both_openings_to_be_covered(divider, pair, start):
     xs = [20, divider, 420]
     cells = predictions(xs, [20, 55, 95, 160, 240])
     lines = [(x + 3, y, end - 3, y + 35) for y in (45, 110, 183) for x, end in zip(xs, xs[1:])]
     image = drawing(xs, YS)
-    for x in range(25, 417, 14):
-        if 40 < x < divider:
-            continue
-        stripe = image[54:57, x : x + 2]
-        np.minimum(stripe, 232, out=stripe)
+    for x in [*pair, *range(start, 417, 14)]:
+        image[54:57, x : x + 2] = 232
     assert len(reconcile_cells(cells, image, BOX, lines)) == 6
 
 
