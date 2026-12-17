@@ -167,24 +167,25 @@ def _clear_join(gray: np.ndarray, grid: PrintedGrid, cell: Opening, lines: Seque
     return _crossing_label((interior <= grid.threshold).astype(np.uint8), start, stop, trace)
 
 
-def _dotted_lines(dark: np.ndarray) -> list[tuple[int, float]]:
+def _dotted_lines(dark: np.ndarray) -> set[tuple[int, float]]:
     """Possible (scanline, pitch) pairs for a sparse rule across one opening."""
     height, width = dark.shape
     # Short runs across a scanline can be the stems of an entire line of text.
     # Measure isolated dots before the text detector's padding hides them.
     bands = defaultdict(list)
     for x, y, w, h, _ in cv2.connectedComponentsWithStats(dark.astype(np.uint8))[2][1:]:
-        if h > max(4, height // 18) or w > max(6, height // 12):
+        if h > max(4, height // 18) or w > max(6, height // 12) or h > max(3, 2 * w):
             continue
-        mid = y + (h - 1) // 2
+        mid = int(y + (h - 1) // 2)
         for row in range(mid - 1, mid + 2):
-            bands[row].append((x + w / 2, w))
-    found = []
-    for row, dots in bands.items():
+            bands[row].append((x + w / 2, w, mid))
+    found = set()
+    for dots in bands.values():
         if len(dots) < 3:
             continue
-        centers, widths = zip(*sorted(dots))
-        if centers[-1] - centers[0] < width / 2:
+        centers, widths, mids = zip(*sorted(dots))
+        span = centers[-1] - centers[0]
+        if span < width / 2:
             continue
         steps = np.diff(centers)
         pitch = median_low(steps)
@@ -193,25 +194,29 @@ def _dotted_lines(dark: np.ndarray) -> list[tuple[int, float]]:
         # A short group of zeros after a digit can have the same spacing.
         if max(centers[0], width - centers[-1]) > 1.5 * pitch + PITCH_TOLERANCE:
             continue
-        # A crossing glyph can absorb a dot. Require a majority of direct
-        # steps and bound the length of any interruption.
+        # A touching label can absorb several dots into one component.
+        # Verify the pitch on isolated dots and the gaps on the ink itself.
         direct = np.abs(steps - pitch) <= PITCH_TOLERANCE
-        if np.count_nonzero(direct) * 2 > len(steps) and max(steps) <= 3 * pitch + PITCH_TOLERANCE:
-            found.append((row, pitch))
+        if np.count_nonzero(direct) * 2 <= len(steps) or 2 * len(steps) * pitch < span:
+            continue
+        row = median_low(mids)
+        limit = 3 * pitch + PITCH_TOLERANCE
+        if max(steps) <= limit or np.diff(np.flatnonzero(dark[row])).max(initial=0) <= limit:
+            found.add((row, pitch))
     return found
 
 
 def _has_separator(gray: np.ndarray, row: list[Opening], lines: list[Box]) -> bool:
-    previous = []
+    previous = set()
     for cell, line in zip(row, lines):
         x, y, right, bottom = cell.box
         # Ignore a one-pixel fringe of antialiased rule ink on all four sides.
         pixels = gray[y + 1 : bottom - 1, x + 1 : right - 1]
         dark = pixels < np.percentile(pixels, 90) - PAPER_TOLERANCE
+        if _divider_ink(dark, cell, line):
+            return True
         dotted = _dotted_lines(dark)
         if any(abs(a - b) <= 1 and abs(pa - pb) <= PITCH_TOLERANCE for a, pa in previous for b, pb in dotted):
-            return True
-        if _divider_ink(dark, cell, line):
             return True
         previous = dotted
     return False

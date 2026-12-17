@@ -280,6 +280,7 @@ def test_sparse_dots_with_crossing_letters_need_only_two_openings(phase):
             image[49:70, x + offset] = 0
     assert len(reconcile_cells(cells, image, box, lines)) == 6
     image[55, 20 + phase : 220 : 6] = 0
+    assert printed_grid(image, box) is not None
     assert reconcile_cells(cells, image, box, lines) == cells
 
 
@@ -287,6 +288,7 @@ def test_faint_dotted_rule_with_fractional_pitch():
     image = drawing(XS, YS)
     cells = predictions(XS, [20, 55, 95, 160, 240])
     lines = [(x + 3, y, end - 3, y + 35) for y in (45, 110, 183) for x, end in zip(XS, XS[1:])]
+    assert len(reconcile_cells(cells, image, BOX, lines)) == 12
     for x in np.arange(24, 417, 14.5):
         stripe = image[54:57, int(x) : int(x) + 2]
         np.minimum(stripe, 232, out=stripe)
@@ -294,7 +296,33 @@ def test_faint_dotted_rule_with_fractional_pitch():
     assert reconcile_cells(cells, image, BOX, lines) == cells
 
 
-@pytest.mark.parametrize("control", ["stems", "leader", "dashes", "noise", "different pitch"])
+@pytest.mark.parametrize("offset,starts", [(1, 16), (2, 12), (3, 12)])
+def test_sparse_rules_must_align_across_columns(offset, starts):
+    image = drawing(XS, YS)
+    cells = predictions(XS, [20, 55, 95, 160, 240])
+    lines = [(x + 3, y, end - 3, y + 35) for y in (45, 110, 183) for x, end in zip(XS, XS[1:])]
+    for i, (x, end) in enumerate(zip(XS, XS[1:])):
+        image[55 + offset * (i % 2), x + 5 : end - 4 : 6] = 0
+    assert len(reconcile_cells(cells, image, BOX, lines)) == starts
+
+
+def test_dots_touching_a_label_are_distinct_from_a_long_gap_in_the_rule():
+    image = drawing(XS, YS)
+    cells = predictions(XS, [20, 55, 95, 160, 240])
+    lines = [(x + 3, y, end - 3, y + 35) for y in (45, 110, 183) for x, end in zip(XS, XS[1:])]
+    for x, end in zip(XS, XS[1:]):
+        mid = (x + end) // 2
+        image[56:70, mid - 15 : mid + 15] = 0
+        image[55, x + 5 : end - 4 : 6] = 0
+        image[55, mid - 15 : mid + 15] = 255
+    assert len(reconcile_cells(cells, image, BOX, lines)) == 12
+    for x, end in zip(XS, XS[1:]):
+        image[55, x + 5 : end - 4 : 6] = 0
+    assert printed_grid(image, BOX) is not None
+    assert reconcile_cells(cells, image, BOX, lines) == cells
+
+
+@pytest.mark.parametrize("control", ["stems", "short stems", "leader", "dashes", "noise", "different pitch"])
 def test_repeated_text_and_ink_in_one_opening_do_not_prove_a_divider(control):
     image = drawing(XS, YS)
     cells = predictions(XS, [20, 55, 95, 160, 240])
@@ -302,6 +330,8 @@ def test_repeated_text_and_ink_in_one_opening_do_not_prove_a_divider(control):
     for i, (x, end) in enumerate(zip(XS, XS[1:])):
         if control == "stems":
             image[49:70, x + 5 : end - 4 : 6] = 0
+        elif control == "short stems":
+            image[54:58, x + 5 : end - 4 : 6] = 0
         elif control == "leader" and i == 1:
             image[55, x + 5 : end - 4 : 6] = 0
         elif control == "dashes":
