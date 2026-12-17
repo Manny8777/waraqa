@@ -314,6 +314,17 @@ def test_close_dashes_in_two_rows_share_columns_even_across_a_whitespace_cut():
     assert rows == [["٢", "-", "-", "-", "١"], ["٤", "-", "-", "-", "٣"]]
 
 
+def test_padding_over_the_dividers_cannot_split_one_dash_column_in_two():
+    image = five_columns()
+    boxes = []
+    for y, start in [(0, 248), (80, 268)]:
+        for x in (160, 360):
+            image[47 + y : 76 + y, x : x + 4] = 12
+        image[60 + y : 62 + y, start : start + 24] = 10
+        boxes += [(138, 36 + y, 230, 88 + y), (310, 36 + y, 402, 88 + y)]
+    assert marked_page(image, boxes, list("١٢٣٤")) == [["٢", "-", "١"], ["٤", "-", "٣"]]
+
+
 def test_outer_marks_and_a_detected_dash_keep_distinct_columns():
     image = five_columns()
     for x in (160, 360):

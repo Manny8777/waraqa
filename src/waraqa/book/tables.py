@@ -385,8 +385,7 @@ def table_cells(
     if not original:
         return table_cells(boxes, texts)
     hm = float(np.median([boxes[i][3] - boxes[i][1] for i in original]))
-    gaps = _column_gaps([boxes[i] for i in original], hm)
-    cuts = [(lo + hi) / 2 for lo, hi in gaps]
+    cuts = _column_cuts([boxes[i] for i in original], hm)
     xs, ys = zip(*(center(box) for box in boxes))
     columns = [bisect_left(cuts, x) for x in xs]
     rows: list[list[int]] = []
@@ -397,7 +396,7 @@ def table_cells(
             rows.append([i])
 
     if marks:
-        columns = _marked_columns(xs, gaps, marks)
+        columns = _marked_columns(xs, cuts, marks)
         for i, mark in marks.items():
             target = _mark_row(i, mark.peers, rows, columns, ys)
             rows[target].append(i)
@@ -413,11 +412,13 @@ def table_cells(
     return out
 
 
-def _marked_columns(xs: Sequence[float], gaps: list[tuple[float, float]], marks: dict[int, TableMark]) -> list[int]:
-    # A single whitespace gap can contain several recovered cells. Replace
-    # its midpoint but keep gaps separating original columns under a colspan.
+def _marked_columns(xs: Sequence[float], cuts: list[float], marks: dict[int, TableMark]) -> list[int]:
+    # Detector padding can overlap a rule. Replace a whitespace cut whenever
+    # a printed divider separates the very same original line centers.
+    original = sorted(x for i, x in enumerate(xs) if i not in marks)
     dividers = {x for mark in marks.values() for x in mark.dividers}
-    cuts = sorted(dividers | {(lo + hi) / 2 for lo, hi in gaps if not any(lo <= x <= hi for x in dividers)})
+    partitions = {bisect_right(original, x) for x in dividers}
+    cuts = sorted(dividers | {x for x in cuts if bisect_right(original, x) not in partitions})
     slots = [bisect_left(cuts, x) for x in xs]
     occupied = {slot: col for col, slot in enumerate(sorted(set(slots)))}
     return [occupied[slot] for slot in slots]
@@ -439,18 +440,18 @@ def _mark_row(
     return min(range(len(rows)), key=lambda r: abs(ys[index] - ys[rows[r][0]]))
 
 
-def _column_gaps(boxes, hm: float) -> list[tuple[float, float]]:
+def _column_cuts(boxes, hm: float) -> list[float]:
     x0 = min(b[0] for b in boxes)
     x1 = max(b[2] for b in boxes)
     cover = np.zeros(int(x1 - x0) + 2, int)
     for b in boxes:
         cover[int(b[0] - x0) : int(b[2] - x0) + 1] += 1
-    gaps, run = [], 0
+    cuts, run = [], 0
     for x, c in enumerate(cover):
         if c == 0:
             run += 1
             continue
         if run > 0.6 * hm:
-            gaps.append((x0 + x - run, x0 + x))
+            cuts.append(x0 + x - run / 2)
         run = 0
-    return gaps
+    return cuts
