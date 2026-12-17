@@ -13,9 +13,9 @@ import sys
 import tempfile
 import unicodedata
 from collections.abc import Callable, Mapping, Sequence
+from dataclasses import dataclass
 from itertools import groupby
 from pathlib import Path
-from typing import NamedTuple
 
 import pikepdf
 from pikepdf import Array, ContentStreamInstruction, Dictionary, Name, Operator, Stream
@@ -870,14 +870,21 @@ _MARK_ADVANCE = 140
 _SPACE_ADVANCE = 330
 
 
-class _Cluster(NamedTuple):
+@dataclass(slots=True)
+class _Cluster:
     text: str
     marks: str
-    advance: int
+    width: int
+    padding: int = 0
+    rewind: int = 0
 
     @property
-    def rewind(self) -> int:
+    def mark_width(self) -> int:
         return _MARK_ADVANCE * len(self.marks)
+
+    @property
+    def advance(self) -> int:
+        return self.width + self.padding + self.mark_width
 
 
 def _line_geometry(box: list[float]) -> tuple[float, float, float]:
@@ -910,9 +917,11 @@ def _marked_clusters(text: str) -> list[_Cluster] | None:
     clusters = []
     i = 0
     while i < len(text):
-        # A separate minus can reverse a heading in MuPDF. Leave the space
-        # on the other side free to carry a final mark for PDFium selection.
-        if text.startswith(" -", i):
+        # A separate minus can reverse a heading in MuPDF. A spaced hyphen
+        # reads the same whether a reader reverses glyphs or code points.
+        if text.startswith(" - ", i):
+            base = " - "
+        elif text.startswith(" -", i):
             base = " -"
         elif unicodedata.category(text[i]) == "Mn":
             base = ""
@@ -923,20 +932,44 @@ def _marked_clusters(text: str) -> list[_Cluster] | None:
         while i < len(text) and unicodedata.category(text[i]) == "Mn":
             i += 1
         marks = text[start:i]
-        if len(base or " ") + len(marks) > 8:
+        if len(marks) > 7:
             return None
-        advance = 500 * len(base) + _MARK_ADVANCE * len(marks)
-        if not marks and base == " ":
-            advance = _SPACE_ADVANCE
-        # PDF.js can move a single space inside the word. At a double space
-        # keep both separate so PDFKit handles them like ordinary whitespace.
-        single_space = base == " " and (not clusters or clusters[-1].text != " ")
-        if marks and (not base or single_space):
-            # At the visual left edge a trailing blank keeps the mark on this line.
-            clusters.append(_Cluster((base or " ") + marks, "", advance))
-        else:
-            clusters.append(_Cluster(base, marks, advance))
+        if not clusters and marks and base in ("", " "):
+            # At the left edge PDF.js moves bare marks to the previous
+            # line. Reuse a trailing space if present. Inside the line
+            # Foxit needs separate glyphs for spaces and final marks.
+            clusters.append(_Cluster(" " + marks, "", 500 * len(base) + _MARK_ADVANCE * len(marks)))
+            continue
+        width = 500 * len(base)
+        if base.endswith(" ") and not marks:
+            width -= 500 - _SPACE_ADVANCE
+        clusters.append(_Cluster(base, marks, width))
     return clusters
+
+
+def _fit_marked_clusters(clusters: list[_Cluster], stretch: float) -> bool:
+    # PDFKit loses marks after wide spaces. Move part of the space into
+    # the preceding advance, keeping its outline and the mark origins fixed.
+    # Poppler still needs a gap of just over 0.03 em on compressed lines.
+    transfer = min(340, max(0, 500 - math.ceil(32 / stretch)))
+    for i, c in enumerate(clusters):
+        if not c.marks:
+            continue
+        if c.text == " " and i and not clusters[i - 1].marks:
+            clusters[i - 1].padding = transfer
+            c.width -= transfer
+
+        # MuPDF ignores mark advances. Reserve the whole span to keep
+        # highlights continuous. Near a space we can leave a small gap
+        # rather than risk a half-em overlap that split words in Poppler.
+        c.rewind = c.mark_width
+        if c.text in (" ", " - "):
+            c.rewind = min(c.rewind, int(499 / stretch))
+            if c.mark_width - c.rewind > _MARK_ADVANCE / math.sqrt(stretch):
+                return False
+        elif c.rewind * stretch >= 500:
+            return False
+    return True
 
 
 def _upright_marked_ops(
@@ -951,20 +984,20 @@ def _upright_marked_ops(
     span, size, baseline = _line_geometry(box)
     total = sum(c.advance for c in clusters)
     unit = span / total
-    # Poppler splits the word if a mark overlaps by half an em or more.
-    if max(c.rewind for c in clusters) * unit >= 0.5 * size:
+    stretch = 1000 * unit / size
+    if not _fit_marked_clusters(clusters, stretch):
         return None
 
     font_key, font = get_font(len(text))
     x, y = _view_to_user_point(box[0], baseline, visible_box, 0)
-    ops = [f"/{font_key} {size:.3f} Tf {100000 * unit / size:.4f} Tz"]
+    ops = [f"/{font_key} {size:.3f} Tf"]
+    scale = 32
+    last_scale = None
     origin = 0
     offset = 0
     codes = []
-    for c in clusters:
-        # MuPDF ignores the advance of nonspacing marks. Give the preceding
-        # glyph the combined advance and position each mark inside that span.
-        codes.append(f"{font.add(c.text, c.advance - c.rewind, c.advance):04X}")
+    for i, c in enumerate(clusters):
+        codes.append(f"{font.add(c.text, c.width, c.width + c.padding + c.rewind):04X}")
         offset += c.advance
         if c.marks:
             codes.append(f"> {c.rewind} <")
@@ -972,11 +1005,22 @@ def _upright_marked_ops(
             # the mark outline reach just past both 2-unit insets so the boxes
             # intersect, keeping the advance and all text positions unchanged.
             codes.extend(f"{font.add(m, _MARK_ADVANCE + 6, _MARK_ADVANCE):04X}" for m in c.marks)
-        if c.marks or offset == total:
-            # PDF.js skips the advance too, so restore the next position explicitly.
-            ops.append(f"1 0 0 1 {x + unit * origin:.4f} {y:.4f} Tm [<{''.join(codes)}>] TJ")
+        next_space = i + 1 < len(clusters) and clusters[i + 1].text == " "
+        if c.marks or offset == total or (scale == 5 and next_space):
+            # PDF.js infers a second space from the gap it sees after
+            # skipping marks. Reduce Tz there and compensate in Tm so
+            # physical positions and selection widths stay unchanged.
+            if scale != last_scale:
+                ops.append(f"{scale} Tz")
+                last_scale = scale
+            matrix_x = 100 * stretch / scale
+            ops.append(f"{matrix_x:.6f} 0 0 1 {x + unit * origin:.4f} {y:.4f} Tm [<{''.join(codes)}>] TJ")
             codes.clear()
             origin = offset
+            # Two actual spaces clear PDF.js's pending word break. Keep
+            # their full gap so the reader can still separate the words.
+            repeated = i > 0 and clusters[i - 1].text == " " and not clusters[i - 1].marks
+            scale = 5 if c.text == " " and c.marks and not repeated and not next_space else 32
     return " ".join(ops)
 
 

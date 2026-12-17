@@ -20,6 +20,7 @@ LINES = [
     "هَذَا كِتَابٌ - وَهَذَا قَلَمٌ.",
     "قَالَ زَيْدٌ وَعُثْمَانَ، ثُمَّ خَرَجَا.",
     "فَتَحَ عَليٌّ البَابَ ثُمَّ رَجَعَ إلى بَيْتِهِ.",
+    "صَاحِبُ  الكِتَابِ",
     "[عُثْمَانُ بْنُ سُلَيْمَانَ السُّوَيْفِيُّ]",
     "«قَالَ عَبْدُ اللهِ»",
     NUMBERS,
@@ -52,12 +53,15 @@ def generate(directory, font_path):
 
 def check(directory):
     from eval.pdf.compare import get_text, normalize
+    from waraqa.alphabet import strip_diacritics
 
     for reader, (text,) in get_text(directory / "searchable.pdf"):
         if normalize(PHRASE) not in normalize(text) or normalize("عَليٌّ البَابَ ثُمَّ") not in normalize(text):
             raise SystemExit(f"{reader} did not recover the marked words")
         if reader in ("MuPDF", "PDF.js") and QUOTE not in text:
             raise SystemExit(f"{reader} did not recover the literal quotation")
+        if "صاحب الكتاب" not in strip_diacritics(normalize(text)):
+            raise SystemExit(f"{reader} joined words across a double space")
         print(f"{reader} passed")
 
 

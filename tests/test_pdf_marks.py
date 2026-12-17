@@ -1,5 +1,9 @@
 """Reader regressions for Arabic OCR in the invisible PDF layer."""
 
+import re
+import shutil
+import struct
+import subprocess
 from dataclasses import replace
 from itertools import product
 from unicodedata import category, normalize
@@ -58,6 +62,64 @@ def _copied_lines(text):
     ]
 
 
+def _glyphs(path):
+    """Read the Unicode mapping of each displayed glyph in content-stream order."""
+    with pikepdf.open(path) as pdf:
+        page = pdf.pages[0]
+        cmap = page.Resources.Font.FVW.ToUnicode.read_bytes().decode()
+        mapping = {
+            int(cid, 16): bytes.fromhex(value).decode("utf-16-be")
+            for cid, value in re.findall(r"^<([0-9A-F]{4})> <([0-9A-F]+)>$", cmap, re.M)
+            if cid != "0000"
+        }
+        glyphs = []
+        for operands, operator in pikepdf.parse_content_stream(page):
+            if str(operator) == "TJ":
+                for token in operands[0]:
+                    if isinstance(token, pikepdf.String):
+                        glyphs.extend(mapping[cid] for (cid,) in struct.iter_unpack(">H", bytes(token)))
+        return glyphs
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "قَالَ عَبْدُ اللهِ الْفَاكِهِيُّ.",
+        "كِتَابٌ - بَابٌ.",
+        "ثُمَّ فِي الْبَيْتِ.",
+        "ثُمَّ  فِي الْبَيْتِ.",
+    ],
+)
+def test_word_boundaries_survive_both_glyph_and_character_reversal(tmp_path, text):
+    glyphs = _glyphs(_export(tmp_path, _page(tmp_path, text)))
+    assert "".join(glyphs)[::-1] == text
+    assert "".join(reversed(glyphs)) == text
+    assert all(len(g) == 1 or g == " - " for g in glyphs)
+
+
+@pytest.mark.parametrize("trailing", ["", " "])
+def test_only_the_line_end_can_share_one_space_with_marks(tmp_path, trailing):
+    text = "قَالَ عَبْدُ اللهِ الْفَاكِهِيُّ"
+    glyphs = _glyphs(_export(tmp_path, _page(tmp_path, text + trailing)))
+    assert glyphs[0] == " " + text[-2:][::-1]
+    assert all(len(g) == 1 for g in glyphs[1:])
+    assert "".join(glyphs)[::-1] == text + " "
+
+
+def test_heading_and_marked_hyphen_keep_all_characters(tmp_path):
+    text = "٢- بَابُ الصَّلَاةِ َ- تَمْهِيد."
+    glyphs = _glyphs(_export(tmp_path, _page(tmp_path, text)))
+    assert "".join(glyphs) == visual_label(text)
+    assert " -" in glyphs
+
+
+@pytest.mark.skipif(not shutil.which("pdftotext"), reason="Poppler is unavailable")
+def test_poppler_keeps_word_breaks_on_compressed_lines(tmp_path):
+    text = "قَالَ عَبْدُ"
+    out = _export(tmp_path, _page(tmp_path, "مقدمة", text, pitch=1))
+    assert text in subprocess.check_output(["pdftotext", str(out), "-"]).decode()
+
+
 def test_mupdf_quote_and_final_marks_stay_on_their_own_lines(tmp_path):
     mu = pytest.importorskip("pymupdf")
     texts = ["الكلام الطيب", QUOTE, "ثُمَّ انْطَلِقْ", "قَالَ رَسُولُ الله - عَلَيهِ السَّلَامُ", "سَلَامٌ عَلَيْكُمْ"]
@@ -68,9 +130,18 @@ def test_mupdf_quote_and_final_marks_stay_on_their_own_lines(tmp_path):
         hits = p.search_for(QUOTE)
         x, y, end, bottom = page.lines[1].box
         assert hits and all(x <= r.x0 <= r.x1 <= end + 0.1 and y <= r.y0 <= r.y1 <= bottom for r in hits)
-        assert max(r.x1 for r in hits) - min(r.x0 for r in hits) > 0.95 * (end - x)
+        covered = 0
+        right = x
+        for r in sorted(hits, key=lambda rect: rect.x0):
+            covered += max(0, r.x1 - max(r.x0, right))
+            right = max(right, r.x1)
+        assert covered > 0.95 * (end - x)
         final = p.search_for("انْطَلِقْ")
-        assert final and all(40 <= r.x0 <= r.x1 < 110 and 210 <= r.y0 <= r.y1 <= 250 for r in final)
+        neighbor = p.search_for("ثُمَّ")
+        x, y, _, bottom = page.lines[2].box
+        assert final and neighbor
+        boundary = min(r.x0 for r in neighbor)
+        assert all(x <= r.x0 <= r.x1 < boundary and y <= r.y0 <= r.y1 <= bottom for r in final)
 
 
 @pytest.mark.parametrize("native", [False, True])
@@ -135,6 +206,24 @@ def test_half_em_mark_overlap_falls_back_to_fixed_width_font(tmp_path):
         page = _page(tmp_path, text, pitch=pitch)
         with pikepdf.open(_export(tmp_path, page, f"width-{pitch}.pdf")) as doc:
             assert expected in doc.pages[0].Resources.Font
+
+
+@pytest.mark.parametrize("text", ["ثُمَّ باب", "ثُمَّ - باب"])
+def test_wide_word_boundaries_keep_mark_rewinds_below_half_an_em(tmp_path, text):
+    out = _export(tmp_path, _page(tmp_path, text, pitch=14))
+    with pikepdf.open(out) as pdf:
+        horizontal = matrix_x = 1
+        rewinds = []
+        for operands, operator in pikepdf.parse_content_stream(pdf.pages[0]):
+            if str(operator) == "Tz":
+                horizontal = float(operands[0]) / 100
+            elif str(operator) == "Tm":
+                matrix_x = float(operands[0])
+            elif str(operator) == "TJ":
+                for token in operands[0]:
+                    if not isinstance(token, pikepdf.String):
+                        rewinds.append(float(token) * horizontal * matrix_x / 1000)
+        assert rewinds and 0 < max(rewinds) < 0.5
 
 
 def test_pdfium_selects_each_digit_once_inside_marked_line(tmp_path):
