@@ -368,6 +368,32 @@ def test_a_single_wide_dot_cannot_give_a_run_two_pitches(pitch, keep):
     assert len(reconcile_cells(cells, image, BOX, lines)) == (8 if keep else 6)
 
 
+def test_clipped_dots_too_far_apart_do_not_match_a_leader():
+    xs = [20, 48, 420]
+    image = drawing(xs, YS)
+    cells = predictions(xs, [20, 55, 95, 160, 240])
+    lines = [(x + 3, y, end - 2, y + 35) for y in (45, 110, 183) for x, end in zip(xs, xs[1:])]
+    image[54:57, [23, 45]] = 232
+    for x in range(55, 414, 21):
+        image[54:57, x : x + 4] = 232
+    # At full width the edge dots would be 25 pixels apart. The leader repeats every 21.
+    assert len(reconcile_cells(cells, image, BOX, lines)) == 6
+
+
+@pytest.mark.parametrize("gap, keep", [(12, False), (14, True)])
+def test_a_break_in_the_longer_run_cannot_reset_the_spacing_of_a_pair(gap, keep):
+    xs = [20, 50, 132]
+    box = (20, 20, 132, 240)
+    image = drawing(xs, YS)
+    cells = predictions(xs, [20, 55, 95, 160, 240])
+    lines = [(x + 3, y, r - 3, y + 35) for y in (45, 110, 183) for x, r in zip(xs, xs[1:])]
+    # The longer run has gaps of 14, 15, 22 and 14 pixels.
+    for x in [28, 28 + gap, 56, 70, 85, 107, 121]:
+        image[54:57, x : x + 2] = 232
+    assert printed_grid(image, box) is not None
+    assert len(reconcile_cells(cells, image, box, lines)) == (8 if keep else 6)
+
+
 @pytest.mark.parametrize(
     "dots, keep",
     [
@@ -380,6 +406,8 @@ def test_a_single_wide_dot_cannot_give_a_run_two_pitches(pitch, keep):
         ([(33, 54, 4, 4)], False),
         ([(33, 53, 3, 4)], False),  # A centered Amiri Bold ٠ beside 2 × 3 dots.
         ([(26, 48, 2, 14), (34, 54, 2, 3)], False),  # ١٠ beside a dotted leader.
+        ([(27, 56, 2, 8), (34, 54, 2, 3)], False),  # Stroke across the dot's bottom.
+        ([(27, 57, 2, 8), (34, 54, 2, 3)], True),  # Text strictly below the dot.
         ([(27, 54, 2, 3), (34, 54, 2, 3)], False),
         ([(28, 54, 4, 3), (43, 54, 2, 3)], False),
         ([(28, 54, 2, 3), (43, 54, 2, 3), (35, 56, 1, 1)], False),

@@ -171,9 +171,13 @@ def _clear_join(gray: np.ndarray, grid: PrintedGrid, cell: Opening, lines: Seque
 class _Dot(NamedTuple):
     center: float
     width: int
-    mid: int
+    top: int
     height: int
     label: int
+
+    @property
+    def mid(self) -> int:
+        return self.top + (self.height - 1) // 2
 
     def clipped(self, width: int) -> bool:
         return min(self.center, width - self.center) == self.width / 2
@@ -212,9 +216,8 @@ def _dotted_lines(dark: np.ndarray, left: int) -> _Dots:
     for label, (x, y, w, h, _) in enumerate(stats[1:], 1):
         if h > max(4, height // 18) or w > max(6, height // 12) or h > max(3, 2 * w):
             continue
-        mid = int(y + (h - 1) // 2)
-        dot = _Dot(float(x + w / 2), int(w), mid, int(h), label)
-        for row in range(mid - 1, mid + 2):
+        dot = _Dot(float(x + w / 2), int(w), int(y), int(h), label)
+        for row in range(dot.mid - 1, dot.mid + 2):
             bands[row].append(dot)
     found = {}
     for band, group in bands.items():
@@ -289,8 +292,8 @@ def _continues(train: _Dots, dots: list[_Dot], pitch: float, neighbor: _Dots, ro
     direct = np.abs(steps - pitch) <= PITCH_TOLERANCE
     if not direct.any():
         return False
-    slots = np.r_[0, np.cumsum(np.maximum(1, np.rint(steps / steps[direct].mean())))]
-    spacing, origin = np.polyfit(slots, centers, 1)
+    # A gap between runs cannot determine the spacing of a pair.
+    spacing = steps[direct].mean()
     width = neighbor.labels.shape[1]
     if width >= (len(short) + 1) * spacing:
         return False
@@ -300,8 +303,9 @@ def _continues(train: _Dots, dots: list[_Dot], pitch: float, neighbor: _Dots, ro
         return False
 
     # Reject a neighboring numeral or stroke crossing the dots, such as ١٠.
-    rows = [row, *(d.mid for d in short)]
-    ink = neighbor.labels[min(rows) : max(rows) + 1]
+    top = min(row, *(d.top for d in short))
+    bottom = max(row + 1, *(d.top + d.height for d in short))
+    ink = neighbor.labels[top:bottom]
     if not np.isin(ink, [0, *(d.label for d in short)]).all():
         return False
     dw = median_low([d.width for d in whole])
@@ -317,7 +321,7 @@ def _continues(train: _Dots, dots: list[_Dot], pitch: float, neighbor: _Dots, ro
         shift = sum(max(0, dw - d.width) / 2 for d in short if d.clipped(width))
         gap = last.center - first.center
         return bool(
-            spacing - PITCH_TOLERANCE - shift <= gap <= spacing + PITCH_TOLERANCE
+            abs(gap + shift - spacing) <= PITCH_TOLERANCE
             and max(first.center, width - last.center) <= spacing + PITCH_TOLERANCE
         )
 
@@ -330,6 +334,8 @@ def _continues(train: _Dots, dots: list[_Dot], pitch: float, neighbor: _Dots, ro
         return False
     if direct.sum() < max(4, 0.75 * len(steps)):
         return False
+    slots = np.r_[0, np.cumsum(np.maximum(1, np.rint(steps / spacing)))]
+    spacing, origin = np.polyfit(slots, centers, 1)
     if np.max(np.abs(centers - (origin + slots * spacing))) > 1:
         return False
     offset = train.left + origin - neighbor.left
