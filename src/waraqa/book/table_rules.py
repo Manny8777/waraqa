@@ -41,8 +41,8 @@ class _Rotation:
         return self.target[0] + x * self.cos + y * self.sin, self.target[1] - x * self.sin + y * self.cos
 
     def text_box(self, box: Sequence[float]) -> Box | None:
-        # The detector reports an axis-aligned envelope. Undo its expansion
-        # before checking for a separator through the middle of a wide line.
+        # The detector reports an axis-aligned envelope. Its extra height
+        # can make wide lines overlap a separator or a neighboring line.
         if not all(map(math.isfinite, box)):
             return None
         x, y = self.point(center(box))

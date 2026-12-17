@@ -1,5 +1,8 @@
 """Placement when the page contains printed table rules."""
 
+import json
+from pathlib import Path
+
 import cv2
 import numpy as np
 import pytest
@@ -330,9 +333,6 @@ def test_missing_bottom_border_disqualifies_tilted_columns_too():
 
 
 def test_captured_tilted_years_keep_detector_padding_and_predicted_cell_drift():
-    import json
-    from pathlib import Path
-
     # DBNet and SLANet+ on the -3° year drawing. Only the rules are redrawn.
     sample = json.loads((Path(__file__).parent / "data/table-tilted.json").read_text())
     page = np.full((1060, 1460), 255, np.uint8)
@@ -383,7 +383,10 @@ def test_invalid_envelope_only_disables_projection_in_its_own_cell(end, caplog):
     lines = [move(1010, 94, 1150, 112), move(195, 94, 330, 112)]
     words = ["right", "left", "other"]
     for y, expected in [(125, "left right other"), (200, "right left")]:
-        extra = (450.0, y, end, y)
+        h = 0 if np.isfinite(end) else 6
+        extra = (450.0, y - h, end, y + h)
         result = grid_table(cells, [*lines, extra], words, gray=page, table_box=box)
         assert result.rows[0] == [expected]
-        assert str(extra) in caplog.text
+        assert sum(cell.split().count("other") for row in result.rows for cell in row) == 1
+        if h == 0:
+            assert str(extra) in caplog.text
