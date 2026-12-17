@@ -66,7 +66,8 @@ def _glyphs(path):
     """Read the Unicode mapping of each displayed glyph in content-stream order."""
     with pikepdf.open(path) as pdf:
         page = pdf.pages[0]
-        cmap = page.Resources.Font.FVW.ToUnicode.read_bytes().decode()
+        (font,) = page.Resources.Font.values()
+        cmap = font.ToUnicode.read_bytes().decode()
         mapping = {
             int(cid, 16): bytes.fromhex(value).decode("utf-16-be")
             for cid, value in re.findall(r"^<([0-9A-F]{4})> <([0-9A-F]+)>$", cmap, re.M)
@@ -85,7 +86,7 @@ def _glyphs(path):
     "text",
     [
         "قَالَ عَبْدُ اللهِ الْفَاكِهِيُّ.",
-        "كِتَابٌ - بَابٌ.",
+        "هَذَا - بَابٌ.",
         "ثُمَّ فِي الْبَيْتِ.",
         "ثُمَّ  فِي الْبَيْتِ.",
     ],
@@ -94,7 +95,6 @@ def test_word_boundaries_survive_both_glyph_and_character_reversal(tmp_path, tex
     glyphs = _glyphs(_export(tmp_path, _page(tmp_path, text)))
     assert "".join(glyphs)[::-1] == text
     assert "".join(reversed(glyphs)) == text
-    assert all(len(g) == 1 or g == " - " for g in glyphs)
 
 
 @pytest.mark.parametrize("trailing", ["", " "])
@@ -110,7 +110,13 @@ def test_heading_and_marked_hyphen_keep_all_characters(tmp_path):
     text = "٢- بَابُ الصَّلَاةِ َ- تَمْهِيد."
     glyphs = _glyphs(_export(tmp_path, _page(tmp_path, text)))
     assert "".join(glyphs) == visual_label(text)
-    assert " -" in glyphs
+
+
+def test_glyph_reversal_keeps_a_final_mark_before_a_spaced_hyphen(tmp_path):
+    text = "كِتَابٌ - بَابٌ."
+    glyphs = _glyphs(_export(tmp_path, _page(tmp_path, text)))
+    assert "".join(glyphs)[::-1] == text
+    assert "".join(reversed(glyphs)).split()[0] == "كِتَابٌ"
 
 
 @pytest.mark.skipif(not shutil.which("pdftotext"), reason="Poppler is unavailable")
@@ -210,7 +216,7 @@ def test_half_em_mark_overlap_falls_back_to_fixed_width_font(tmp_path):
 
 @pytest.mark.parametrize("text", ["ثُمَّ باب", "ثُمَّ - باب"])
 def test_wide_word_boundaries_keep_mark_rewinds_below_half_an_em(tmp_path, text):
-    out = _export(tmp_path, _page(tmp_path, text, pitch=14))
+    out = _export(tmp_path, _page(tmp_path, "مقدمة", text, pitch=17))
     with pikepdf.open(out) as pdf:
         horizontal = matrix_x = 1
         rewinds = []
@@ -223,7 +229,14 @@ def test_wide_word_boundaries_keep_mark_rewinds_below_half_an_em(tmp_path, text)
                 for token in operands[0]:
                     if not isinstance(token, pikepdf.String):
                         rewinds.append(float(token) * horizontal * matrix_x / 1000)
-        assert rewinds and 0 < max(rewinds) < 0.5
+        assert rewinds and all(0 < r < 0.5 for r in rewinds)
+
+
+def test_mupdf_finds_a_wide_word_with_stacked_final_marks(tmp_path):
+    mu = pytest.importorskip("pymupdf")
+    text = "ثُمَّ باب"
+    with mu.open(_export(tmp_path, _page(tmp_path, "مقدمة", text, pitch=17))) as doc:
+        assert doc[0].search_for(text)
 
 
 def test_pdfium_selects_each_digit_once_inside_marked_line(tmp_path):
@@ -242,9 +255,37 @@ def test_pdfium_selects_each_digit_once_inside_marked_line(tmp_path):
 
 def test_mupdf_keeps_quranic_marks_and_spaced_hyphen_in_reading_order(tmp_path):
     mu = pytest.importorskip("pymupdf")
-    texts = ["مقدمة", "٢- بَابُ الصَّلَاةِ", "سَبِيلِ ٱللَّهِ - لَهُ عِلْمٌ", "وَزِدْنِي عِلْمًاۖ", "كَلِمَةٌ - أُخْرَى"]
+    texts = [
+        "مقدمة",
+        "٢- بَابُ الصَّلَاةِ",
+        "سَبِيلِ ٱللَّهِ - لَهُ عِلْمٌ",
+        "وَزِدْنِي عِلْمًاۖ",
+        "كَلِمَةٌ - أُخْرَى",
+        "قَالَ - - عَبْدُ",
+        "٢- - بَابُ الصَّلَاةِ",
+    ]
     with mu.open(_export(tmp_path, _page(tmp_path, *texts))) as pdf:
         assert _copied_lines(pdf[0].get_text()) == texts
+
+
+def test_mupdf_can_drag_across_word_and_final_mark_without_selecting_hyphen(tmp_path):
+    mu = pytest.importorskip("pymupdf")
+    word = "كِتَابٌ"
+    page = _page(tmp_path, "مقدمة", f"{word} - بَابٌ")
+    with mu.open(_export(tmp_path, page)) as doc:
+        p = doc[0]
+        hits = p.search_for(word)
+        text = p.get_textpage()
+        y = (hits[0].y0 + hits[0].y1) / 2
+        start = mu.mupdf.FzPoint(max(r.x1 for r in hits) + 0.01, y)
+        left = min(r.x0 for r in hits)
+        hyphen = p.search_for("-")[0].x0
+        # A search hit alone cannot tell whether dragging skips directly
+        # from the last letter to the mark and the following hyphen.
+        assert any(
+            mu.mupdf.fz_copy_selection(text.this, start, mu.mupdf.FzPoint(x, y), 0).strip() == word
+            for x in (left, (left + hyphen) / 2, hyphen)
+        )
 
 
 def test_pdfium_keeps_first_letter_on_sparse_page(tmp_path):
