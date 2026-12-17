@@ -129,7 +129,7 @@ def dash_candidates(
                 bordering = tuple(
                     dividers[i] for i in (cell.col - 1, cell.col + cell.colspan - 1) if 0 <= i < len(dividers)
                 )
-                yield TableMark(b, tuple(bands), bordering), line_crop(gray[y:end, x:right], local)
+                yield TableMark(b, tuple(bands), bordering, (y, end)), line_crop(gray[y:end, x:right], local)
 
 
 def read_dashes(

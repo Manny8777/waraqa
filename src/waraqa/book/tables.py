@@ -371,6 +371,7 @@ class TableMark:
     box: Box
     peers: tuple[int, ...]
     dividers: tuple[float, ...]
+    band: tuple[float, float] | None = None  # Printed opening in page coordinates.
 
 
 def table_cells(
@@ -380,11 +381,12 @@ def table_cells(
         return []
     # A retry's box is sized for the reader. It cannot establish line height,
     # a column gap or the first line of a new row.
-    original = [i for i in range(len(boxes)) if not marks or i not in marks]
-    if not original:
+    marks = marks or {}
+    original = [i for i in range(len(boxes)) if i not in marks]
+    if not original and any(mark.band is None for mark in marks.values()):
         return table_cells(boxes, texts)
-    hm = float(np.median([boxes[i][3] - boxes[i][1] for i in original]))
-    cuts = _column_cuts([boxes[i] for i in original], hm)
+    hm = float(np.median([boxes[i][3] - boxes[i][1] for i in original])) if original else 0.0
+    cuts = _column_cuts([boxes[i] for i in original], hm) if original else []
     xs, ys = zip(*(center(box) for box in boxes))
     columns = [bisect_left(cuts, x) for x in xs]
     rows: list[list[int]] = []
@@ -396,9 +398,7 @@ def table_cells(
 
     if marks:
         columns = _marked_columns(xs, cuts, marks)
-        for i, mark in marks.items():
-            target = _mark_row(i, mark.peers, rows, columns, ys)
-            rows[target].append(i)
+        rows = _attach_marks(marks, rows, columns, ys)
 
     n_cols = max(columns) + 1
     out = []
@@ -423,20 +423,41 @@ def _marked_columns(xs: Sequence[float], cuts: list[float], marks: dict[int, Tab
     return [occupied[slot] for slot in slots]
 
 
-def _mark_row(
-    index: int, peers: tuple[int, ...], rows: list[list[int]], columns: list[int], ys: Sequence[float]
-) -> int:
-    # A printed band can contain multiple fallback rows. Favor a free slot
-    # with the most supporting peers, then the closest median center.
-    candidates = []
-    for r, row in enumerate(rows):
-        centers = [ys[j] for j in row if j in peers]
-        if centers:
-            taken = any(columns[j] == columns[index] for j in row)
-            candidates.append((taken, -len(centers), abs(ys[index] - median(centers)), r))
-    if candidates:
-        return min(candidates)[-1]
-    return min(range(len(rows)), key=lambda r: abs(ys[index] - ys[rows[r][0]]))
+def _attach_marks(
+    marks: dict[int, TableMark], rows: list[list[int]], columns: list[int], ys: Sequence[float]
+) -> list[list[int]]:
+    separate: dict[tuple[float, float], list[int]] = {}
+    for i, mark in marks.items():
+        # An inset table can exclude every peer. In that case only original
+        # detections inside the printed opening can anchor the mark.
+        candidates = []
+        for r, row in enumerate(rows):
+            if mark.peers:
+                centers = [ys[j] for j in row if j in mark.peers and j not in marks]
+            elif mark.band is not None:
+                top, bottom = mark.band
+                centers = [ys[j] for j in row if j not in marks and top <= ys[j] <= bottom]
+            else:
+                continue
+            if centers:
+                taken = any(columns[j] == columns[i] for j in row)
+                support = len(centers) if mark.peers else 0
+                candidates.append((taken, -support, abs(ys[i] - median(centers)), r))
+        if candidates:
+            rows[min(candidates)[-1]].append(i)
+        elif mark.band is not None:
+            separate.setdefault(mark.band, []).append(i)
+        else:
+            # Older callers can supply marks without a printed interval.
+            min(rows, key=lambda row: abs(ys[i] - ys[row[0]])).append(i)
+
+    if not separate:
+        return rows
+    # Order mark-only rows by the printed band. Attached marks cannot change
+    # the order of the original row groups.
+    ordered = [(median(ys[j] for j in row if j not in marks), row) for row in rows]
+    ordered.extend(((top + bottom) / 2, row) for (top, bottom), row in separate.items())
+    return [row for _, row in sorted(ordered, key=lambda pair: pair[0])]
 
 
 def _column_cuts(boxes, hm: float) -> list[float]:

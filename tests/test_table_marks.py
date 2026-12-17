@@ -269,11 +269,11 @@ def five_columns():
     return image
 
 
-def marked_page(image, boxes, texts, *, tables=None):
+def marked_page(image, boxes, texts, *, tables=None, table_box=(20, 20, 520, 180)):
     from waraqa.book import export
     from waraqa.book.render import BookRenderer
 
-    region = Region("table", (20, 20, 520, 180), 0.98)
+    region = Region("table", table_box, 0.98)
     page = Image.fromarray(image)
     det = detect(models(Reader(originals=texts), [region]), page, boxes=boxes)
     assert det.texts[: len(texts)] == texts
@@ -299,6 +299,62 @@ def test_multiple_dashes_cannot_split_offset_numbers_in_the_same_row(model_size)
     model = None if model_size is None else SimpleNamespace(cells=lambda *args: cells[:model_size])
     rows = marked_page(image, boxes, ["٩", "٨"], tables=model)
     assert rows == [["٨", "-", "-", "-", "٩"]] + ([[""] * 5] if model_size == 10 else [])
+
+
+@pytest.mark.parametrize("model_size", [None, 0, 1, 6])
+@pytest.mark.parametrize("top", [27, 29])
+def test_inset_table_cannot_move_a_recovered_dash_into_the_next_row(top, model_size):
+    from waraqa.book.tables import Cell
+
+    image = np.full((120, 190), 255, np.uint8)
+    for x in (20, 70, 120, 170):
+        image[19:102, x - 1 : x + 2] = 0
+    for y in (20, 60, 100):
+        image[y - 1 : y + 2, 19:172] = 0
+    for x in (43, 143):
+        image[23:42, x : x + 4] = image[69:88, x : x + 4] = 12
+    image[32, 90:100] = 10
+    # Both upper numbers are inside the frame. Only the inset asset loses them.
+    boxes = [(33, 13, 57, 41), (133, 13, 157, 41), (33, 64, 57, 92), (133, 64, 157, 92)]
+    cells = [Cell((x, y, x + 50, y + 40), r, c) for r, y in enumerate((20, 60)) for c, x in enumerate((20, 70, 120))]
+    model = None if model_size is None else SimpleNamespace(cells=lambda *args: cells[:model_size])
+    rows = marked_page(image, boxes, list("١٢٣٤"), tables=model, table_box=(20, top, 170, 100))
+    first = ["٢", "-", "١"] if top == 27 else ["", "-", ""]
+    assert rows == [first, ["٤", "", "٣"]]
+
+
+def test_only_recovered_marks_use_their_bands_and_dividers():
+    from waraqa.book.tables import TableMark, table_cells
+
+    # Both outer rows lost their peers. The crop positions would create four rows.
+    boxes = [(130, 86, 140, 94), (30, 31, 40, 39), (110, 42, 120, 50), (55, 74, 65, 82)]
+    marks = {i: TableMark(box, (), (90,), (22, 59) if i in (1, 2) else (62, 99)) for i, box in enumerate(boxes)}
+    assert table_cells(boxes, ["—", "-", "–", "–"], marks=marks) == [["–", "-"], ["—", "–"]]
+
+
+def test_a_surviving_detected_dash_can_anchor_a_peerless_mark():
+    from waraqa.book.tables import TableMark, table_cells
+
+    # The closer row has a value under the dash but lies outside its band.
+    boxes = [(38, 42, 52, 48), (38, 60, 52, 72), (88, 60, 102, 72), (90, 55, 100, 59)]
+    marks = {3: TableMark(boxes[3], (), (70,), (22, 59))}
+    assert table_cells(boxes, ["—", "١", "٢", "-"], marks=marks) == [["-", "—"], ["٢", "١"]]
+
+
+def test_separate_bands_surround_a_populated_row_without_changing_its_values():
+    from waraqa.book.tables import TableMark, table_cells
+
+    boxes = [(20, 60, 40, 80), (90, 60, 110, 80), (96, 101, 104, 110), (96, 31, 104, 40)]
+    marks = {2: TableMark(boxes[2], (), (70,), (92, 130)), 3: TableMark(boxes[3], (), (70,), (22, 50))}
+    assert table_cells(boxes, ["١", "٢", "–", "-"], marks=marks) == [["-", ""], ["٢", "١"], ["–", ""]]
+
+
+def test_a_mark_without_a_recorded_band_still_uses_its_peers():
+    from waraqa.book.tables import TableMark, table_cells
+
+    boxes = [(30, 25, 60, 45), (30, 60, 60, 80), (90, 52, 100, 58)]
+    marks = {2: TableMark(boxes[2], (0,), (70,))}
+    assert table_cells(boxes, ["١", "٢", "-"], marks=marks) == [["-", "١"], ["", "٢"]]
 
 
 def test_close_dashes_in_two_rows_share_columns_even_across_a_whitespace_cut():
