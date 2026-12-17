@@ -10,7 +10,7 @@
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import cv2
 import numpy as np
@@ -27,9 +27,9 @@ from .layout_detector import LayoutDetector, Region
 from .line_crop import line_crop
 from .page import Asset, Line, Page, Source
 from .roles import Role
-from .table_marks import read_dashes
+from .table_marks import local_marks, read_dashes
 from .table_structure import reconcile_cells
-from .tables import TableModel, grid_table, table_cells
+from .tables import TableMark, TableModel, grid_table, table_cells
 from .text_lines import TextLineDetector
 
 ASSET_LABELS = {"picture", "table", "formula", "ornament"}
@@ -99,6 +99,7 @@ class Detections:
     visuals: list[str]
     english: set[int]
     regions: list[Region]
+    marks: dict[int, TableMark] = field(default_factory=dict)
 
 
 def analyze_page(models: Models, name: str, image: Image.Image, source: Source | None = None) -> AnalyzedPage:
@@ -224,7 +225,7 @@ def build_page(
         )
         for i, (b, t, v, r) in enumerate(zip(det.boxes, det.texts, det.visuals, roles))
     ]
-    assets, crops = _assets(name, gray, regions, det.boxes, det.texts, texty, tables)
+    assets, crops = _assets(name, gray, regions, det.boxes, det.texts, texty, tables, det.marks)
     # Every line suppressed as TABLE or FIGURE_TEXT must belong to a retained asset.
     asset_boxes = {
         Role.TABLE: [a.box for a in assets if a.label == "table"],
@@ -382,16 +383,19 @@ def _table_readings(
     attempts = decimals.decisions(reader, [crops[i] for i in indices], [reads[i] for i in indices])
     replacements = {i: d.reading for i, d in zip(indices, attempts, strict=True) if d.reading}
     additions = [
-        (b, r) for b, r in read_dashes(reader, gray, tables, det.boxes, det.texts) if _hint(b, kept) == Role.TABLE
+        (mark, r)
+        for mark, r in read_dashes(reader, gray, tables, det.boxes, det.texts)
+        if _hint(mark.box, kept) == Role.TABLE
     ]
     if not replacements and not additions:
         return det
     updated = Detections(
-        det.boxes + [b for b, r in additions],
-        det.texts + [r.text for b, r in additions],
-        det.visuals + [r.visual for b, r in additions],
+        det.boxes + [mark.box for mark, _ in additions],
+        det.texts + [r.text for _, r in additions],
+        det.visuals + [r.visual for _, r in additions],
         det.english,
         det.regions,
+        marks={i: mark for i, (mark, _) in enumerate(additions, len(det.boxes))},
     )
     for i, r in replacements.items():
         updated.texts[i], updated.visuals[i] = r.text, r.visual
@@ -532,6 +536,7 @@ def _assets(
     texts: list[str],
     texty: frozenset[int] | set[int] = frozenset(),
     table_model: TableModel | None = None,
+    marks: dict[int, TableMark] | None = None,
 ):
     width, height = gray.size
     stem = _safe_asset_stem(name)
@@ -559,7 +564,8 @@ def _assets(
                 asset.cells = found.rows
                 asset.spans = [[list(s) for s in row] for row in found.spans]
             else:
-                asset.cells = table_cells(line_boxes, line_texts)
+                recovered = local_marks(marks, asset.box, inside) if marks else None
+                asset.cells = table_cells(line_boxes, line_texts, marks=recovered)
         assets.append(asset)
     return assets, crops
 

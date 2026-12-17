@@ -12,12 +12,13 @@ from bisect import bisect_left, bisect_right
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
+from statistics import median
 
 import cv2
 import numpy as np
 
 from .._onnx import session
-from .geometry import area, center, intersection_area
+from .geometry import Box, area, center, intersection_area
 from .table_rules import Rules, detect_rules, table_crop
 
 log = logging.getLogger(__name__)
@@ -363,48 +364,93 @@ def _join(ids: list[int], boxes: Sequence[Sequence[float]], texts: Sequence[str]
     return " ".join(texts[i] for group in sorted(groups, key=reading_order) for i in sorted(group, key=rtl)).strip()
 
 
-def table_cells(boxes: Sequence[Sequence[float]], texts: Sequence[str]) -> list[list[str]]:
+@dataclass(frozen=True)
+class TableMark:
+    """A recovered line with its table, verified peers and bordering dividers."""
+
+    box: Box
+    table: Box
+    peers: tuple[int, ...]
+    dividers: tuple[float, ...]
+
+
+def table_cells(
+    boxes: Sequence[Sequence[float]], texts: Sequence[str], *, marks: dict[int, TableMark] | None = None
+) -> list[list[str]]:
     if not boxes:
         return []
-    hm = float(np.median([b[3] - b[1] for b in boxes]))
-    edges = _column_edges(boxes, hm)
-    n_cols = len(edges) - 1
-    rows: list[dict] = []
-    for i in sorted(range(len(boxes)), key=lambda i: (boxes[i][1] + boxes[i][3]) / 2):
-        cy = (boxes[i][1] + boxes[i][3]) / 2
-        col = _column(boxes[i], edges)
-        if rows and cy - rows[-1]["cy"] < 0.7 * hm and all(_column(boxes[j], edges) != col for j in rows[-1]["ids"]):
-            rows[-1]["ids"].append(i)
+    # A retry's box is sized for the reader. It cannot establish line height,
+    # a column gap or the first line of a new row.
+    original = [i for i in range(len(boxes)) if not marks or i not in marks]
+    if not original:
+        return table_cells(boxes, texts)
+    hm = float(np.median([boxes[i][3] - boxes[i][1] for i in original]))
+    gaps = _column_gaps([boxes[i] for i in original], hm)
+    cuts = [(lo + hi) / 2 for lo, hi in gaps]
+    xs, ys = zip(*(center(box) for box in boxes))
+    columns = [bisect_left(cuts, x) for x in xs]
+    rows: list[list[int]] = []
+    for i in sorted(original, key=ys.__getitem__):
+        if rows and ys[i] - ys[rows[-1][0]] < 0.7 * hm and all(columns[j] != columns[i] for j in rows[-1]):
+            rows[-1].append(i)
         else:
-            rows.append({"cy": cy, "ids": [i]})
+            rows.append([i])
+
+    if marks:
+        columns = _marked_columns(xs, gaps, marks)
+        for i, mark in marks.items():
+            target = _mark_row(i, mark.peers, rows, columns, ys)
+            rows[target].append(i)
+
+    n_cols = max(columns) + 1
     out = []
     for row in rows:
         cells = [""] * n_cols
-        for i in sorted(row["ids"], key=lambda i: boxes[i][1]):
-            c = _column(boxes[i], edges)
+        for i in sorted(row, key=lambda i: boxes[i][1]):
+            c = columns[i]
             cells[c] = f"{cells[c]} {texts[i]}".strip()
         out.append(cells[::-1])
     return out
 
 
-def _column_edges(boxes, hm: float) -> list[float]:
+def _marked_columns(xs: Sequence[float], gaps: list[tuple[float, float]], marks: dict[int, TableMark]) -> list[int]:
+    # A single whitespace gap can contain several recovered cells. Replace
+    # its midpoint but keep gaps separating original columns under a colspan.
+    dividers = {x for mark in marks.values() for x in mark.dividers}
+    cuts = sorted(dividers | {(lo + hi) / 2 for lo, hi in gaps if not any(lo <= x <= hi for x in dividers)})
+    slots = [bisect_left(cuts, x) for x in xs]
+    occupied = {slot: col for col, slot in enumerate(sorted(set(slots)))}
+    return [occupied[slot] for slot in slots]
+
+
+def _mark_row(
+    index: int, peers: tuple[int, ...], rows: list[list[int]], columns: list[int], ys: Sequence[float]
+) -> int:
+    # A printed band can contain multiple fallback rows. Favor a free slot
+    # with the most supporting peers, then the nearest of those baselines.
+    candidates = []
+    for r, row in enumerate(rows):
+        centers = [ys[j] for j in row if j in peers]
+        if centers:
+            taken = any(columns[j] == columns[index] for j in row)
+            candidates.append((taken, -len(centers), abs(ys[index] - median(centers)), r))
+    if candidates:
+        return min(candidates)[-1]
+    return min(range(len(rows)), key=lambda r: abs(ys[index] - ys[rows[r][0]]))
+
+
+def _column_gaps(boxes, hm: float) -> list[tuple[float, float]]:
     x0 = min(b[0] for b in boxes)
     x1 = max(b[2] for b in boxes)
     cover = np.zeros(int(x1 - x0) + 2, int)
     for b in boxes:
         cover[int(b[0] - x0) : int(b[2] - x0) + 1] += 1
-    cuts, run = [], 0
+    gaps, run = [], 0
     for x, c in enumerate(cover):
         if c == 0:
             run += 1
             continue
         if run > 0.6 * hm:
-            cuts.append(x0 + x - run / 2)
+            gaps.append((x0 + x - run, x0 + x))
         run = 0
-    return [x0 - 1, *cuts, x1 + 1]
-
-
-def _column(box, edges: list[float]) -> int:
-    cx = (box[0] + box[2]) / 2
-    k = next((k for k in range(len(edges) - 1) if edges[k] <= cx <= edges[k + 1]), 0)
-    return max(0, min(len(edges) - 2, k))
+    return gaps

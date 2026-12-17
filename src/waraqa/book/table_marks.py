@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterator, Sequence
+from dataclasses import replace
 from statistics import median
 
 import cv2
@@ -13,6 +14,7 @@ from .geometry import Box, center, contains_center, intersection_area
 from .line_crop import line_crop
 from .table_rules import MIN_CONTRAST
 from .table_structure import Opening, printed_grid
+from .tables import TableMark
 
 
 def _peer_band(gray: np.ndarray, cell: Opening, threshold: float, text: str) -> tuple[float, float, bool] | None:
@@ -71,28 +73,29 @@ def _candidate(
 
 def dash_candidates(
     gray: np.ndarray, tables: Sequence[Box], boxes: list[Box], texts: list[str]
-) -> Iterator[tuple[Box, np.ndarray]]:
+) -> Iterator[tuple[TableMark, np.ndarray]]:
     for table in tables:
         grid = printed_grid(gray, table)
         if not grid:
             continue
+        dividers = [(left[1] + right[0]) / 2 for left, right in zip(grid.columns, grid.columns[1:])]
         for row in grid.rows:
             if len(row) < 3:
                 continue
             top, bottom = row[0].box[1], row[0].box[3]
-            nearby = [(b, t) for b, t in zip(boxes, texts) if top <= center(b)[1] <= bottom]
+            nearby = [i for i, box in enumerate(boxes) if top <= center(box)[1] <= bottom]
             peers = []
             empty = []
             for cell in row:
-                hits = [(b, t) for b, t in nearby if contains_center(cell.box, b)]
+                hits = [i for i in nearby if contains_center(cell.box, boxes[i])]
                 if not hits:
                     empty.append(cell)
-                elif len(hits) == 1 and hits[0][1].strip():
-                    peers.append((cell, *hits[0]))
+                elif len(hits) == 1 and texts[hits[0]].strip():
+                    peers.append((cell, hits[0]))
             if len(peers) < 2:
                 continue
-            typical = median(b[3] - b[1] for _, b, _ in peers)
-            baseline = median(center(b)[1] for _, b, _ in peers)
+            typical = median(boxes[i][3] - boxes[i][1] for _, i in peers)
+            baseline = median(center(boxes[i])[1] for _, i in peers)
             bands = None
             for cell in empty:
                 candidate = _candidate(gray, cell, grid.threshold, typical, baseline)
@@ -107,25 +110,42 @@ def dash_candidates(
                 ):
                     continue
                 if bands is None:
-                    bands = [band for peer, _, text in peers if (band := _peer_band(gray, peer, grid.threshold, text))]
+                    bands = {i: band for peer, i in peers if (band := _peer_band(gray, peer, grid.threshold, texts[i]))}
                     # Descending curves can outweigh the joining strokes in
                     # short Arabic words. Require an independent numeric reference.
-                    if len(bands) < 2 or not any(digits for _, _, digits in bands):
+                    if len(bands) < 2 or not any(digits for _, _, digits in bands.values()):
                         break
                 # A clipped crop can lift a low mark. The entire stroke must
                 # fit the band of every usable peer on its row.
-                if not all(lo < first and last < hi for lo, hi, _ in bands):
+                if not all(lo < first and last < hi for lo, hi, _ in bands.values()):
                     continue
                 x, y, right, end = cell.box
                 local = b[0] - x, b[1] - y, b[2] - x, b[3] - y
-                yield b, line_crop(gray[y:end, x:right], local)
+                edges = tuple(
+                    dividers[i] for i in (cell.col - 1, cell.col + cell.colspan - 1) if 0 <= i < len(dividers)
+                )
+                yield TableMark(b, table, tuple(bands), edges), line_crop(gray[y:end, x:right], local)
 
 
 def read_dashes(
     reader: Waraqa, gray: np.ndarray, tables: Sequence[Box], boxes: list[Box], texts: list[str]
-) -> list[tuple[Box, Recognition]]:
+) -> list[tuple[TableMark, Recognition]]:
     candidates = list(dash_candidates(gray, tables, boxes, texts))
     if not candidates:
         return []
-    marks = reader.recognize([crop for _, crop in candidates], crop=False, split=False)
-    return [(b, r) for (b, _), r in zip(candidates, marks) if r.text in ("-", "–", "—") and r.confidence >= 0.4]
+    readings = reader.recognize([crop for _, crop in candidates], crop=False, split=False)
+    return [
+        (mark, r)
+        for (mark, _), r in zip(candidates, readings, strict=True)
+        if r.text in ("-", "–", "—") and r.confidence >= 0.4
+    ]
+
+
+def local_marks(marks: dict[int, TableMark], table: Box, inside: list[int]) -> dict[int, TableMark]:
+    """Convert page line IDs to the table-local IDs used for geometric fallback."""
+    local = {i: j for j, i in enumerate(inside)}
+    return {
+        local[i]: replace(mark, peers=tuple(local[p] for p in mark.peers if p in local))
+        for i, mark in marks.items()
+        if mark.table == table and i in local
+    }
