@@ -65,6 +65,10 @@ waraqa line.png
 
 Useful flags: `--pages 1-20`, `--title "عنوان الكتاب"`, `--page-breaks`, `--page-separator "--- ص {page} ---"`, `--version v1-int8` (14 MB edge model).
 
+For densely printed Arabic prose, try `waraqa book.pdf --dense-lines` or `waraqa --page page.png --dense-lines`. The optional retry reads uncertain lines between two aligned neighbors, using their vertical midpoints as crop limits. It accepts a more confident Arabic reading only if it keeps the letter count or adds letters and preserves the number tokens. The original English fallback, detected boxes and page layout stay in place. This adds recognition work and can still introduce errors. Compare a few pages of the edition before processing a book.
+
+In Python pass `options=PageOptions(dense_lines=True)` to `convert` after importing `PageOptions` from `waraqa.book`. Single-line inputs and default conversions are unchanged.
+
 ### Python
 
 ```python
