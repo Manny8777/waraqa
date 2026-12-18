@@ -17,7 +17,10 @@ def check_device(device: Device) -> None:
     if device not in DEVICES:
         raise ValueError(f"Unknown device {device!r}. Choose 'cpu' or 'cuda'.")
     if device == "cuda" and CUDA not in ort.get_available_providers():
-        raise RuntimeError("CUDA requested but CUDAExecutionProvider is unavailable. Install onnxruntime-gpu.")
+        raise RuntimeError(
+            "CUDA requested but CUDAExecutionProvider is unavailable. "
+            "Use onnxruntime-gpu in a separate environment without onnxruntime (see the README)."
+        )
 
 
 def session(model_path: str | Path, threads: int | None = None, *, device: Device = "cpu") -> ort.InferenceSession:

@@ -138,7 +138,7 @@ def test_book_cli_does_not_fall_back_to_cpu(runtime, monkeypatch, tmp_path, mode
                 "cuda",
             ]
         )
-    assert not (tmp_path / "page" / "book.txt").exists()
+    assert not (tmp_path / "page").exists()
 
 
 def test_convert_rejects_ambiguous_device_and_invalid_workers(tmp_path, runtime):
