@@ -80,6 +80,7 @@ def retry_dense_lines(
             or line.reader != "waraqa"
             or line.box != tuple(map(round, box))
             or line.text != original.text
+            or line.visual != original.visual
             or line.role not in PROSE_ROLES
             or id(line) in edges
             or i in protected
