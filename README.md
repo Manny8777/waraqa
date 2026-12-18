@@ -46,6 +46,32 @@ uv pip install -e .
 
 </details>
 
+### Optional CUDA inference
+
+CPU remains the default. Use `--device cuda` for line images, page images or PDFs on an NVIDIA GPU.
+Python calls accept `device="cuda"` in `Waraqa`, `Waraqa.from_hub`, `load_models` and `convert`.
+If you pass preloaded `models` to `convert`, select the device when loading them and omit `device` from `convert`.
+
+Use a separate environment. The CPU and GPU wheels both install the `onnxruntime` module. The following
+source-checkout example uses Linux x86-64, Python 3.12, uv 0.13, ONNX Runtime 1.32 and an NVIDIA driver
+supporting CUDA 13. Run it from the repository root, with a new environment directory.
+
+```sh
+uv venv --python 3.12 .venv-cuda
+printf 'onnxruntime\n' > .venv-cuda/exclude.txt
+uv pip install --python .venv-cuda/bin/python --excludes .venv-cuda/exclude.txt \
+    -r pyproject.toml 'onnxruntime-gpu[cuda,cudnn]==1.32.0'
+PYTHONPATH=src .venv-cuda/bin/python -m waraqa.cli book.pdf -o out/ --device cuda
+PYTHONPATH=src .venv-cuda/bin/python -m waraqa.cli line.png --device cuda
+```
+
+This runs from source to keep the CPU runtime dependency out of the GPU environment.
+For different systems see the [ONNX Runtime CUDA requirements](https://onnxruntime.ai/docs/execution-providers/CUDA-ExecutionProvider.html).
+CUDA book conversion rejects `--workers` values above 1. Each worker would allocate another set of models
+and GPU work buffers. Explicit CUDA requests fail if a loaded model cannot initialize the CUDA provider.
+ONNX Runtime can still place individual operators on the CPU, particularly for `v1-int8`. Prefer `v1` for CUDA.
+Check output on your own scans, since floating-point differences can affect the decoded text.
+
 ---
 
 ## Quick Start
@@ -81,32 +107,6 @@ result = convert("book.pdf", "out/", workers=4, page_breaks=True)
 for page in result.pages:
     print(page.page_number, page.parts()["footnotes"])
 ```
-
-### Optional CUDA inference
-
-CPU remains the default. Use `--device cuda` for line images, page images or PDFs on an NVIDIA GPU.
-Python calls accept `device="cuda"` in `Waraqa`, `Waraqa.from_hub`, `load_models` and `convert`.
-If you pass preloaded `models` to `convert`, select the device when loading them and omit `device` from `convert`.
-
-Use a separate environment. The CPU and GPU wheels both install the `onnxruntime` module. The following
-source-checkout example uses Linux x86-64, Python 3.12, uv 0.13, ONNX Runtime 1.32 and an NVIDIA driver
-supporting CUDA 13. Run it from the repository root, with a new environment directory.
-
-```sh
-uv venv --python 3.12 .venv-cuda
-printf 'onnxruntime\n' > .venv-cuda/exclude.txt
-uv pip install --python .venv-cuda/bin/python --excludes .venv-cuda/exclude.txt \
-    -r pyproject.toml 'onnxruntime-gpu[cuda,cudnn]==1.32.0'
-PYTHONPATH=src .venv-cuda/bin/python -m waraqa.cli book.pdf -o out/ --device cuda
-PYTHONPATH=src .venv-cuda/bin/python -m waraqa.cli line.png --device cuda
-```
-
-This runs from source to keep the CPU runtime dependency out of the GPU environment.
-For different systems see the [ONNX Runtime CUDA requirements](https://onnxruntime.ai/docs/execution-providers/CUDA-ExecutionProvider.html).
-CUDA book conversion rejects `--workers` values above 1. Each worker would allocate another set of models
-and GPU work buffers. Explicit CUDA requests fail if a loaded model cannot initialize the CUDA provider.
-ONNX Runtime can still place individual operators on the CPU, particularly for `v1-int8`. Prefer `v1` for CUDA.
-Check output on your own scans, since floating-point differences can affect the decoded text.
 
 ---
 
