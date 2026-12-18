@@ -128,3 +128,28 @@ def test_cli_enables_retry_for_books(monkeypatch, tmp_path):
     cli.main([str(tmp_path / "book.pdf"), "--dense-lines"])
     cli.main([str(tmp_path / "book.pdf")])
     assert [o.dense_lines for o in options] == [True, False]
+
+
+@pytest.mark.parametrize(("before", "after"), [("١٢٫٥٠٠", "١٢٬٥٠٠"), ("-٣", "٣"), ("٣٪", "٣")])
+def test_readings_with_numeric_values_keep_signs_and_separators(before, after):
+    primary = Recognition(f"ورد في الحساب {before}", "قديم", 0.44)
+    retry = Recognition(f"ورد في الحساب {after}", "جديد", 0.96)
+    result, _ = _run(original=primary, alternate=retry)
+    assert result.lines[1].text == primary.text
+
+
+def test_midpoint_does_not_extend_into_formula():
+    boxes = [(20, 27, 300, 77), ROWS[1], (20, 140, 300, 190)]
+    page, attempts = _run(boxes=boxes, regions=[Region("formula", (60, 84, 280, 89), 0.98)])
+    assert page.lines[1].text == PRIMARY.text and len(attempts) == 1
+
+
+def test_retry_cannot_turn_a_column_edge_into_a_repeated_header():
+    from waraqa.book.book_rules import fix_book
+
+    boxes = [(20, 50, 230, 100), (20, 80, 230, 130), (20, 122, 230, 172)]
+    different = Recognition("حرف صعب", "بعص فرح", 0.44)
+    pages = [_run(boxes=boxes, original=primary)[0] for primary in (RETRY, different, RETRY)]
+    fix_book(pages)
+    assert [page.lines[1].text for page in pages] == [RETRY.text, different.text, RETRY.text]
+    assert all(page.lines[1].role == "body" for page in pages)

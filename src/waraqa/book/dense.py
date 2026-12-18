@@ -2,12 +2,11 @@
 
 from __future__ import annotations
 
-import re
-
 import numpy as np
 
 from ..alphabet import ARABIC_LETTER_RE
 from ..ocr import Recognition, Waraqa
+from .book_rules import edge_rows, is_credit
 from .geometry import Box, center, intersection_area
 from .page import Page
 from .roles import Role
@@ -31,6 +30,8 @@ def _neighbors(index: int, boxes: list[Box]) -> tuple[Box, Box] | None:
     if height <= 0 or width < 4 * height:
         return None
     _, y = center(box)
+    # Expanded detector boxes overlap on dense pages. Compare row centers relative to
+    # the local height so the spacing and competition tests scale with resolution.
     above, below = [], []
     for j, other in enumerate(boxes):
         if index == j:
@@ -59,27 +60,31 @@ def _neighbors(index: int, boxes: list[Box]) -> tuple[Box, Box] | None:
     return top, bottom
 
 
-def _midpoint_crop(gray: np.ndarray, index: int, boxes: list[Box]) -> np.ndarray | None:
+def _midpoint_crop(gray: np.ndarray, index: int, boxes: list[Box], excluded: list[Box]) -> np.ndarray | None:
     box = boxes[index]
     neighbors = _neighbors(index, boxes)
     if not neighbors:
         return None
     y = center(box)[1]
     top, bottom = (round((y + center(other)[1]) / 2) for other in neighbors)
-    crop = gray[top:bottom, round(box[0]) : round(box[2])]
+    left, right = round(box[0]), round(box[2])
+    if any(intersection_area((left, top, right, bottom), region) for region in excluded):
+        return None
+    crop = gray[top:bottom, left:right]
     return crop if crop.size else None
 
 
-def _arabic(text: str) -> bool:
-    return not any(ch.isalpha() and ch != "ـ" and not ARABIC_LETTER_RE.fullmatch(ch) for ch in text)
+def _prose(text: str) -> bool:
+    return not is_credit(text) and not any(
+        ch.isnumeric() or (ch.isalpha() and ch != "ـ" and not ARABIC_LETTER_RE.fullmatch(ch)) for ch in text
+    )
 
 
 def _better(old: Recognition, new: Recognition) -> bool:
     return (
         new.confidence >= max(0.70, old.confidence + 0.10)
         and len(ARABIC_LETTER_RE.findall(new.text)) >= max(5, len(ARABIC_LETTER_RE.findall(old.text)))
-        and re.findall(r"\d+", old.text) == re.findall(r"\d+", new.text)
-        and _arabic(new.text)
+        and _prose(new.text)
     )
 
 
@@ -92,6 +97,8 @@ def retry_dense_lines(
     excluded: list[Box],
 ) -> None:
     """Change only the paired logical and visual readings, after English fallback and layout."""
+    top, bottom, _ = edge_rows(page)
+    edges = top | bottom
     protected = {i for pair in page.entries for i in pair}
     attempts = {}
     for i, original in enumerate(primary):
@@ -100,13 +107,14 @@ def retry_dense_lines(
             original.confidence >= 0.65
             or line.reader != "waraqa"
             or line.role not in (Role.BODY, Role.MATN, Role.SHARH)
+            or id(line) in edges
             or i in protected
             or len(ARABIC_LETTER_RE.findall(original.text)) < 3
-            or not _arabic(original.text)
+            or not _prose(original.text)
             or any(intersection_area(boxes[i], region) for region in excluded)
         ):
             continue
-        crop = _midpoint_crop(gray, i, boxes)
+        crop = _midpoint_crop(gray, i, boxes, excluded)
         if crop is not None:
             attempts[i] = crop
     if attempts:
