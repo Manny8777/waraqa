@@ -80,7 +80,7 @@ def model_dir(tmp_path):
 
 
 def test_all_book_models_use_cuda(runtime, model_dir):
-    load_models(model_dir=model_dir, device="cuda", threads=2)
+    load_models(version="v1", model_dir=model_dir, device="cuda", threads=2)
     assert set(runtime) == {"v1", "lines", "layout", "couplets", "english", "tables"}
     for model in runtime.values():
         assert model.providers[0] == CUDA
@@ -95,7 +95,12 @@ def test_no_silent_cpu_session_on_cuda_failure(runtime, monkeypatch):
 
 
 def test_cuda_requires_gpu_runtime_before_download(runtime, monkeypatch):
+    import huggingface_hub
+
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", lambda *a, **kw: pytest.fail("unexpected download"))
     monkeypatch.setattr(ort, "get_available_providers", lambda: [CPU])
+    with pytest.raises(RuntimeError, match="onnxruntime-gpu"):
+        Waraqa.from_hub(device="cuda")
     with pytest.raises(RuntimeError, match="onnxruntime-gpu"):
         load_models(device="cuda")
     with pytest.raises(SystemExit, match="2"):
@@ -118,7 +123,7 @@ def test_book_cli_does_not_fall_back_to_cpu(runtime, monkeypatch, tmp_path, mode
     Image.new("L", (180, 250), 255).save(image)
     monkeypatch.setattr(ort.InferenceSession, "get_providers", lambda self: [CPU])
     with pytest.raises(RuntimeError, match="CUDA.*v1.onnx"):
-        cli.main([str(image), "--page", "--model-dir", str(model_dir), "--device", "cuda"])
+        cli.main([str(image), "--version", "v1", "--page", "--model-dir", str(model_dir), "--device", "cuda"])
     assert not (tmp_path / "page" / "book.txt").exists()
 
 

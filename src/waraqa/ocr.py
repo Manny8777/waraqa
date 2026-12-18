@@ -16,7 +16,7 @@ import cv2
 import numpy as np
 from PIL import Image
 
-from ._onnx import Device, session
+from ._onnx import Device, check_device, session
 from .bidi import logical_from_visual
 
 # Default Hugging Face Hub repository for Waraqa models; falls back to upstream Apache-2.0
@@ -95,11 +95,14 @@ class Waraqa:
         version: str = DEFAULT_VERSION,
         repo_id: str = HUB_REPO,
         aux_repo_id: str = AUX_HUB_REPO,
+        *,
+        device: Device = "cpu",
         **kwargs,
     ) -> Waraqa:
         """Load a model version from a Hugging Face Hub repo."""
         from huggingface_hub import hf_hub_download
 
+        check_device(device)
         hub_config(repo_id)
         if "lines" not in kwargs:
             try:
@@ -109,7 +112,7 @@ class Waraqa:
                     kwargs["lines"] = hf_hub_download(aux_repo_id, LINE_FINDER)
                 except Exception:
                     kwargs["lines"] = None
-        return cls(hf_hub_download(repo_id, f"models/{version}.onnx"), **kwargs)
+        return cls(hf_hub_download(repo_id, f"models/{version}.onnx"), device=device, **kwargs)
 
     def read(self, image: ImageLike, crop: bool = True, split: bool = True) -> str:
         """Read the text in an image of a text line (or a short multi-line crop)."""
