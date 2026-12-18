@@ -32,6 +32,7 @@ def session(model_path: str | Path, threads: int | None = None, *, device: Devic
     # CUDA libraries from NVIDIA wheels may be outside the system library path.
     if hasattr(ort, "preload_dlls"):
         ort.preload_dlls(directory="")
+    # Avoid TF32 rounding and exhaustive convolution searches for varying line widths.
     cuda = {"use_tf32": 0, "cudnn_conv_algo_search": "HEURISTIC"}
     result = ort.InferenceSession(str(model_path), options, providers=[(CUDA, cuda), CPU], enable_fallback=False)
     # Some runtime versions accept the provider list but open a CPU session on driver/library failure.

@@ -158,7 +158,7 @@ def resolve_model_paths(
 
 
 def check_book_device(device: Device, workers: int) -> None:
-    if device == "cuda" and workers != 1:
+    if device == "cuda" and workers > 1:
         raise ValueError("CUDA book conversion requires --workers 1 (workers=1 in Python).")
     check_device(device)
 

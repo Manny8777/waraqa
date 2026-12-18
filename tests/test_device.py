@@ -118,12 +118,26 @@ def test_table_session_failure_is_explicit_for_cuda(runtime, monkeypatch):
     assert load_models_from_paths(ModelPaths("r", "l", "layout", "c"), device="cuda").tables is None
 
 
-def test_book_cli_does_not_fall_back_to_cpu(runtime, monkeypatch, tmp_path, model_dir):
+@pytest.mark.parametrize("workers", ["0", "1"])
+def test_book_cli_does_not_fall_back_to_cpu(runtime, monkeypatch, tmp_path, model_dir, workers):
     image = tmp_path / "page.png"
     Image.new("L", (180, 250), 255).save(image)
     monkeypatch.setattr(ort.InferenceSession, "get_providers", lambda self: [CPU])
     with pytest.raises(RuntimeError, match="CUDA.*v1.onnx"):
-        cli.main([str(image), "--version", "v1", "--page", "--model-dir", str(model_dir), "--device", "cuda"])
+        cli.main(
+            [
+                str(image),
+                "--workers",
+                workers,
+                "--version",
+                "v1",
+                "--page",
+                "--model-dir",
+                str(model_dir),
+                "--device",
+                "cuda",
+            ]
+        )
     assert not (tmp_path / "page" / "book.txt").exists()
 
 
