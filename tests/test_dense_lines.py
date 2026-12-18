@@ -14,7 +14,7 @@ PRIMARY = Recognition("هذا سطر", "رطس اذه", 0.45)
 RETRY = Recognition("هذا سطر واضح", "حضاو رطس اذه", 0.92)
 
 
-def _run(*, boxes=ROWS, original=PRIMARY, alternate=RETRY, dense=True, regions=(), english=None):
+def _fixture(*, boxes=ROWS, original=PRIMARY, alternate=RETRY, regions=(), english=None):
     gray = np.full((240, 360), 255, dtype=np.uint8)
     gray[:, 20] = np.arange(240)
     crops = []
@@ -33,7 +33,12 @@ def _run(*, boxes=ROWS, original=PRIMARY, alternate=RETRY, dense=True, regions=(
         couplets=SimpleNamespace(pairs=lambda *args: []),
         english=english,
     )
-    page = analyze_page(models, "page", Image.fromarray(gray), options=PageOptions(dense_lines=dense)).page
+    return models, Image.fromarray(gray), crops
+
+
+def _run(*, dense=True, **kwargs):
+    models, image, crops = _fixture(**kwargs)
+    page = analyze_page(models, "page", image, options=PageOptions(dense_lines=dense)).page
     return page, crops
 
 
@@ -61,6 +66,11 @@ def test_dense_reading_keeps_layout_and_only_sees_the_middle_strip():
         [*ROWS, (3, 91, 355, 141)],
         [*ROWS, (145, 110, 165, 121)],
         [*ROWS, (25, 53, 293, 103)],
+        [(20, y, 210, y + 50) for y in (50, 90, 130)],
+        [(20, 57, 300, 107), ROWS[1], (20, 147, 300, 197)],
+        [(20, 29, 300, 79), ROWS[1], (20, 151, 300, 201)],
+        [(0, 50, 184, 100), ROWS[1], (136, 130, 320, 180)],
+        [(20, 65, 300, 85), *ROWS[1:]],
     ],
 )
 def test_ambiguous_neighbors_and_column_edges_skip_extra_inference(boxes):
@@ -90,7 +100,9 @@ def test_short_latin_and_confident_lines_keep_the_first_reading(text, confidence
         ("قول المؤلف (٣)", "قول المؤلف كامل", 0.98),
         ("قول المؤلف ٣", "قول المؤلف ٤", 0.98),
         ("قول المؤلف", "قول المؤلف ٩", 0.97),
-        ("هذا سطر", "هذا سطر D0", 0.99),
+        ("هذا سطر", "هذا سطر D", 0.99),
+        ("هذا سطر", "هذا سطر جديد", 0.705),
+        ("قال", "كلام", 0.99),
     ],
 )
 def test_confidence_alone_cannot_replace_reading(original, text, confidence):
@@ -111,23 +123,45 @@ def test_english_fallback_decides_on_the_primary_crop():
     assert result.lines[1].text == "The English line"
 
 
-def test_cli_enables_retry_for_books(monkeypatch, tmp_path):
+@pytest.mark.parametrize("workers", [1, 2])
+@pytest.mark.parametrize("dense", [False, True])
+def test_cli_exports_the_selected_reading(monkeypatch, tmp_path, workers, dense):
+    import concurrent.futures
     import importlib
 
     from waraqa import cli
 
     conversion = importlib.import_module("waraqa.book.convert")
-    options = []
+    models, image, _ = _fixture()
+    src, out = tmp_path / "page.png", tmp_path / "out"
+    image.save(src)
+    monkeypatch.setattr(conversion, "resolve_model_paths", lambda **kwargs: object())
+    monkeypatch.setattr(conversion, "load_models_from_paths", lambda *args, **kwargs: models)
+    monkeypatch.setattr(conversion, "_WORKER_MODELS", models)
+    monkeypatch.setattr(conversion, "_worker_init", lambda paths: None)
+    monkeypatch.setattr(concurrent.futures, "ProcessPoolExecutor", concurrent.futures.ThreadPoolExecutor)
+    flags = ["--dense-lines"] if dense else []
+    assert cli.main([str(src), "--page", "--workers", str(workers), "-o", str(out), *flags]) == 0
+    (page,) = conversion.load_pages(out)
+    assert page.lines[1].text == (RETRY if dense else PRIMARY).text
 
-    def convert(*args, **kwargs):
-        options.append(kwargs["options"])
-        return SimpleNamespace(epub="", docx="", markdown="", text="", jsonl="", pdf=None, searchable_pdf=None)
 
-    monkeypatch.setattr(conversion, "resolve_model_paths", lambda **kwargs: None)
-    monkeypatch.setattr(conversion, "convert", convert)
-    cli.main([str(tmp_path / "book.pdf"), "--dense-lines"])
-    cli.main([str(tmp_path / "book.pdf")])
-    assert [o.dense_lines for o in options] == [True, False]
+@pytest.mark.parametrize("protection", ["footnote", "entry", "reordered"])
+def test_does_not_replace_a_protected_or_reassigned_line(protection):
+    from waraqa.book.dense import retry_dense_lines
+    from waraqa.book.roles import Role
+
+    page, _ = _run(dense=False)
+    if protection == "footnote":
+        page.lines[1].role = Role.FOOTNOTE
+    elif protection == "entry":
+        page.entries = [(1, 2)]
+    else:
+        page.lines[1].box = (20, 91, 300, 141)
+    reader = SimpleNamespace(recognize=lambda *a, **k: [RETRY])
+    strong = Recognition("يقول الكاتب", "بتاكلا لوقي", 0.98)
+    retry_dense_lines(page, reader, np.full((240, 360), 255, dtype=np.uint8), ROWS, [strong, PRIMARY, strong], [])
+    assert page.lines[1].text == PRIMARY.text
 
 
 @pytest.mark.parametrize(("before", "after"), [("١٢٫٥٠٠", "١٢٬٥٠٠"), ("-٣", "٣"), ("٣٪", "٣")])

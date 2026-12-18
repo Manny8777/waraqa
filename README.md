@@ -65,9 +65,7 @@ waraqa line.png
 
 Useful flags: `--pages 1-20`, `--title "عنوان الكتاب"`, `--page-breaks`, `--page-separator "--- ص {page} ---"`, `--version v1-int8` (14 MB edge model).
 
-For densely printed Arabic prose, try `waraqa book.pdf --dense-lines` or `waraqa --page page.png --dense-lines`. The optional retry reads uncertain lines between two aligned neighbors, using their vertical midpoints as crop limits. It keeps only more confident Arabic readings with at least as many Arabic letters and skips numbers, potential running headers at column edges and protected regions. The English fallback and initial page layout stay in place. Book-wide rules still use the resulting text, which can affect headings and other roles across pages. This adds recognition work and can still introduce errors. Compare a few pages of the edition before processing a book.
-
-In Python pass `options=PageOptions(dense_lines=True)` to `convert` after importing `PageOptions` from `waraqa.book`. Single-line inputs and default conversions are unchanged.
+For densely printed Arabic prose, try `waraqa book.pdf --dense-lines` or `waraqa --page page.png --dense-lines`. When the usual crop is squeezed between nearby lines, padding can leave the text too small for the reader. This option retries uncertain body, matn and sharh lines between two aligned neighbors, using the vertical midpoints without extra padding. It keeps only more confident Arabic readings with at least as many Arabic letters and skips numbers, potential running headers at column edges and protected regions. The English fallback and initial page layout stay in place. Book-wide rules still use the resulting text, which can affect headings and other roles across pages. This adds recognition work and can still introduce errors. Compare a few pages of the edition before processing a book.
 
 ### Python
 
@@ -85,6 +83,8 @@ result = convert("book.pdf", "out/", workers=4, page_breaks=True)
 for page in result.pages:
     print(page.page_number, page.parts()["footnotes"])
 ```
+
+In Python pass `options=PageOptions(dense_lines=True)` to `convert` after importing `PageOptions` from `waraqa.book`. Single-line inputs and default conversions are unchanged.
 
 ---
 

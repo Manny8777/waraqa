@@ -49,6 +49,7 @@ def _neighbors(index: int, boxes: list[Box]) -> tuple[Box, Box] | None:
             (above if gap < 0 else below).append((abs(gap), other))
     if not above or not below:
         return None
+    # An isolated block edge or a short gap to a second column is not a row pitch.
     (up, top), (down, bottom) = min(above), min(below)
     if min(up, down) < 0.38 * height or max(up, down) > 1.6 * min(up, down) or up + down > 2.35 * height:
         return None
@@ -81,6 +82,7 @@ def _prose(text: str) -> bool:
 
 
 def _better(old: Recognition, new: Recognition) -> bool:
+    # A confident but truncated strip can lose a word from an otherwise readable line.
     return (
         new.confidence >= max(0.70, old.confidence + 0.10)
         and len(ARABIC_LETTER_RE.findall(new.text)) >= max(5, len(ARABIC_LETTER_RE.findall(old.text)))
@@ -101,17 +103,22 @@ def retry_dense_lines(
     edges = top | bottom
     protected = {i for pair in page.entries for i in pair}
     attempts = {}
-    for i, original in enumerate(primary):
-        line = page.lines[i]
+    # Table marks can extend the detections beyond the original reader batch.
+    for i, (line, box) in enumerate(zip(page.lines, boxes, strict=True)):
+        if i >= len(primary):
+            break
+        original = primary[i]
         if (
             original.confidence >= 0.65
             or line.reader != "waraqa"
+            or line.box != tuple(map(round, box))
+            or line.text != original.text
             or line.role not in (Role.BODY, Role.MATN, Role.SHARH)
             or id(line) in edges
             or i in protected
             or len(ARABIC_LETTER_RE.findall(original.text)) < 3
             or not _prose(original.text)
-            or any(intersection_area(boxes[i], region) for region in excluded)
+            or any(intersection_area(box, region) for region in excluded)
         ):
             continue
         crop = _midpoint_crop(gray, i, boxes, excluded)
