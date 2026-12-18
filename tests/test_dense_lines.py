@@ -85,8 +85,11 @@ def test_protected_layout_regions(label):
     assert result.lines[1].text == PRIMARY.text
 
 
-@pytest.mark.parametrize("text,confidence", [("ح", 0.1), ("(٣)", 0.35), ("كتاب ABC", 0.3), ("هذا سطر", 0.93)])
-def test_short_latin_and_confident_lines_keep_the_first_reading(text, confidence):
+@pytest.mark.parametrize(
+    "text,confidence",
+    [("ح", 0.1), ("(٣)", 0.35), ("كتاب ABC", 0.3), ("قال النبي ﷺ", 0.4), ("دار المعارف", 0.32), ("هذا سطر", 0.93)],
+)
+def test_ineligible_readings_skip_the_second_pass(text, confidence):
     result, attempts = _run(original=Recognition(text, text, confidence))
     assert result.lines[1].text == text
     assert len(attempts) == 1
@@ -187,3 +190,43 @@ def test_retry_cannot_turn_a_column_edge_into_a_repeated_header():
     fix_book(pages)
     assert [page.lines[1].text for page in pages] == [RETRY.text, different.text, RETRY.text]
     assert all(page.lines[1].role == "body" for page in pages)
+
+
+def test_low_confidence_alternative_with_large_gain_is_still_uncertain():
+    result, attempts = _run(alternate=Recognition("هذا سطر جديد", "بديل", 0.65))
+    assert len(attempts) == 2 and result.lines[1].text == PRIMARY.text
+
+
+def test_table_mark_appended_after_primary_reads_stays_intact():
+    from waraqa.book import Line, Role
+    from waraqa.book.dense import retry_dense_lines
+
+    page, _ = _run(dense=False)
+    mark = Line((335, 170, 350, 190), "-", "-", Role.TABLE)
+    page.lines.append(mark)
+    strong = Recognition("يقول الكاتب", "بتاكلا لوقي", 0.98)
+    reader = SimpleNamespace(recognize=lambda *a, **k: [RETRY])
+    retry_dense_lines(
+        page, reader, np.full((240, 360), 255, dtype=np.uint8), [*ROWS, mark.box], [strong, PRIMARY, strong], []
+    )
+    assert page.lines[1].text == RETRY.text
+    assert page.lines[-1].text == "-" and page.lines[-1].role == Role.TABLE
+
+
+def test_book_rules_use_corrected_interior_text_when_identifying_headers():
+    from waraqa.book.book_rules import fix_book
+
+    boxes = [(20, y, 230, y + 50) for y in (50, 90, 130)]
+
+    def book(dense):
+        pages = []
+        for i, words in enumerate(["يقول الكاتب", "كلام جديد آخر", "في هذا الباب"]):
+            original = Recognition(words, words[::-1], 0.45 if i == 0 else 0.98)
+            page, _ = _run(dense=dense, boxes=boxes, original=original)
+            page.lines[-1].text = ["في فضل العلم", "في زمن قريب", "كلمات أخيرة"][i]
+            pages.append(page)
+        fix_book(pages)
+        return pages
+
+    assert all(page.lines[0].role == "body" for page in book(False))
+    assert all(page.lines[0].role == "header" for page in book(True))
